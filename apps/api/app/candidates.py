@@ -23,8 +23,11 @@ class MalformedResponse(ValueError):
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
 
-def coerce_number(value: Any) -> Optional[float]:
-    """92, 92.5, "92.5", "92/100", "score: 7" -> a float; anything else -> None."""
+def coerce_number(value: Any, scale: float = 100.0) -> Optional[float]:
+    """
+    92, 92.5, "92.5", "score: 7" -> a float; "8/10" -> 8/10 of `scale` ("92/100" -> 92 with the
+    default scale of 100, "8/10" -> 8 with scale=10); anything else -> None.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -37,7 +40,7 @@ def coerce_number(value: Any) -> Optional[float]:
         number = float(match.group(0))
         denom = re.search(r"/\s*(\d+(?:\.\d+)?)", text[match.end():])
         if denom and float(denom.group(1)) > 0:
-            number = number / float(denom.group(1)) * 100
+            number = number / float(denom.group(1)) * scale
         return number
     return None
 
@@ -143,6 +146,12 @@ class GeminiClip(BaseModel):
     hook_transcript: str = ""
     reasoning: str = ""
     transcript_lines: Optional[List[TranscriptLine]] = None
+    scores: Optional[dict] = None
+    confidence: Any = None
+    hook_line: str = ""
+    description: str = ""
+    hashtags: Any = None
+    explanation: str = ""
 
     @field_validator("virality_score", mode="before")
     @classmethod
@@ -157,10 +166,16 @@ class GeminiClip(BaseModel):
             raise ValueError("clip_id is not a number")
         return int(number)
 
-    @field_validator("title", "hook_transcript", "reasoning", mode="before")
+    @field_validator("title", "hook_transcript", "reasoning", "hook_line", "description", "explanation",
+                     mode="before")
     @classmethod
     def _text(cls, value: Any) -> str:
         return "" if value is None else str(value)
+
+    @field_validator("scores", mode="before")
+    @classmethod
+    def _scores(cls, value: Any) -> Optional[dict]:
+        return value if isinstance(value, dict) else None
 
     @field_validator("transcript_lines", mode="before")
     @classmethod
@@ -185,6 +200,44 @@ def parse_gemini_clips(text: str) -> List[dict]:
         except ValidationError as exc:
             log.warning("skipped an invalid clip from Gemini: %s", exc.errors()[:2])
             continue
-        clip["virality_score"] = int(clip["virality_score"])
+        _apply_rubric(clip)
         clips.append(clip)
+    clips.sort(key=lambda c: c.get("final_score", c["virality_score"]), reverse=True)
     return clips
+
+
+def _apply_rubric(clip: dict) -> None:
+    """Gemini clips get the same rubric, code-computed score and review flags as transcript clips."""
+    from app import editorial
+
+    scores = clip.pop("scores", None)
+    confidence = coerce_number(clip.pop("confidence", None))
+    clip["hashtags"] = editorial.clean_hashtags(clip.get("hashtags"))
+    if len(clip.get("hook_line", "").split()) > 8:
+        clip["hook_line"] = ""
+    clip["explanation"] = clip.get("explanation") or clip.get("reasoning", "")
+    clip["reasoning"] = clip["reasoning"] or clip["explanation"]
+    if not scores:
+        clip["virality_score"] = int(clip["virality_score"])  # legacy single number from the model
+        clip["needs_review"] = True
+        clip["review_reasons"] = ["No rubric scores from the model"]
+        return
+    rubric = editorial.clean_rubric(scores)
+    missing = rubric.pop("_missing")
+    clip["rubric"] = rubric
+    clip["final_score"] = editorial.final_score(rubric)
+    clip["virality_score"] = round(clip["final_score"])
+    conf = 0.5 if confidence is None else (confidence / 100 if confidence > 1 else confidence)
+    clip["confidence"] = round(max(0.0, min(1.0, conf)), 2)
+    reasons = []
+    if clip["confidence"] < 0.5:
+        reasons.append("Low model confidence")
+    if rubric["standalone"] < 5:
+        reasons.append("May need missing context")
+    if rubric["ending"] < 5:
+        reasons.append("Weak or abrupt ending")
+    if missing:
+        reasons.append("The model skipped some scores")
+    reasons.append("Timestamps from Gemini are about 1 s precise; check the start and end")
+    clip["review_reasons"] = reasons
+    clip["needs_review"] = True

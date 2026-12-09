@@ -1,0 +1,40 @@
+{
+  "name": "podcast_money",
+  "content_type": "podcast",
+  "about": "Two stories with clear payoffs separated by small talk. A good picker finds both stories, starts at their first real line and ends on their conclusion.",
+  "sentences": [
+    "Okay so we're rolling, is the mic working?",
+    "Yeah I can hear you fine, let's get started.",
+    "Thanks for having me on, it's been a crazy week.",
+    "So, I want to ask about the money thing you mentioned before we started.",
+    "Most people spend their money before they ever see it clearly.",
+    "I learned that the hard way when I was twenty five.",
+    "We had a business that made a lot of revenue and kept almost nothing.",
+    "Every single month the bank account went back to zero.",
+    "So I started writing down every expense, even the coffee.",
+    "Within one year we had six months of savings in the bank.",
+    "That one habit changed how we run the whole company.",
+    "Anyway, how's the new studio going?",
+    "Good, the lighting took forever though.",
+    "We moved the desk three times.",
+    "Here's what nobody tells you about hiring your first employee.",
+    "You think you are hiring for skills, but you are really hiring for trust.",
+    "We hired a brilliant engineer who never told anyone when he was stuck.",
+    "It cost us three months and almost the whole company.",
+    "Now every interview has one question about a time they asked for help.",
+    "That single question has saved us more than any tool we ever bought.",
+    "Alright, we should probably take a short break.",
+    "Yeah, let's grab some water and come back."
+  ],
+  "expected": [[4, 10], [14, 19]],
+  "recorded_answer": {"clips": [
+    {"start_id": 3, "end_id": 10, "hook_sentence_id": 4, "title": "Write down every expense",
+     "hook_line": "The habit that saved our company", "description": "One habit.", "hashtags": ["#money"],
+     "scores": {"hook": 7, "emotion": 6, "curiosity": 7, "standalone": 8, "payoff": 8, "shareability": 7, "visual": 4, "ending": 8},
+     "confidence": 0.8, "explanation": "Complete story with a result."},
+    {"start_id": 14, "end_id": 19, "hook_sentence_id": 14, "title": "Hire for trust",
+     "hook_line": "Skills are not what you hire", "description": "Trust beats skill.", "hashtags": ["#hiring"],
+     "scores": {"hook": 8, "emotion": 6, "curiosity": 7, "standalone": 8, "payoff": 8, "shareability": 7, "visual": 4, "ending": 8},
+     "confidence": 0.8, "explanation": "Clear lesson with a story."}
+  ]}
+}

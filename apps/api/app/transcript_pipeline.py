@@ -8,13 +8,15 @@ timestamps rather than model guesses, and the LLM only reads a compact transcrip
 
 import hashlib
 import json
-import re
+import logging
+import math
 import os
+import re
 import subprocess
 import time
 import wave
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import httpx
 import numpy as np
@@ -32,29 +34,21 @@ FREE_MODEL_CHAIN = [
     for m in os.environ.get(
         "FREE_MODEL_CHAIN",
         "nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-super-vl:free,"
-        "openrouter/free,dots-studio/dots-3-note-preview:free",
+        "dots-studio/dots-3-note-preview:free",
     ).split(",")
     if m.strip()
 ]
-DEFAULT_OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", AUTO_FREE)
-
-CLIP_SELECTION_PROMPT = """You are an expert short-form video editor. Below is a timestamped transcript of a long video. Each line is "[start-end] text" in seconds.
-
-Pick up to {max_clips} standalone segments that would perform well as vertical Shorts:
-1. Duration: {length_rule} Never pad a clip with unrelated speech to reach a length. Start and end on line boundaries from the transcript.
-2. Hook: the first 5 seconds open with a bold claim, surprising fact, strong opinion, or emotional moment.
-3. Standalone: the clip makes sense without the rest of the video.
-4. Clips must not overlap. Spread them across the whole video.
-
-Return ONLY a JSON object in this exact shape:
-{"clips": [{"start_seconds": 12.3, "end_seconds": 58.1, "title": "Catchy hook title", "virality_score": 92, "hook_transcript": "First sentence spoken", "reasoning": "Why this moment works", "broll": [{"at_seconds": 20.5, "show": "Photo of the product being mentioned"}]}]}
-virality_score is 0-100. Order clips from highest to lowest virality_score.
-broll: up to 3 moments inside the clip where a real photo or video would illustrate what is said (a product, place, person, number or event mentioned). "show" says concretely what to show. Use an empty list if nothing fits.
-
-TRANSCRIPT:
-{transcript}"""
+# The default model is a fixed, configurable choice; the free chain is only a fallback
+DEFAULT_OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL") or FREE_MODEL_CHAIN[0]
+# Clip length range used by every engine unless the user sets their own
+MIN_CLIP_SECONDS = float(os.environ.get("CLIPPERX_MIN_SECONDS", 18))
+MAX_CLIP_SECONDS = float(os.environ.get("CLIPPERX_MAX_SECONDS", 45))
 
 _whisper = None
+log = logging.getLogger("clipperx.transcript")
+
+from app.candidates import MalformedResponse, parse_model_clips  # noqa: E402
+from app.editorial import split_sentences  # noqa: E402  (re-exported for callers)
 
 
 class PipelineError(RuntimeError):
@@ -334,56 +328,81 @@ def _complete(api_key: str, model_name: str, prompt: str) -> str:
     return text
 
 
-def length_rule(min_seconds: float, max_seconds: float) -> str:
-    if min_seconds == MIN_CLIP_SECONDS and max_seconds == MAX_CLIP_SECONDS:
-        return "ideally 30 to 60 seconds. A complete moment may be as short as 15 seconds."
-    return f"every clip MUST be between {min_seconds:g} and {max_seconds:g} seconds long."
+def pick_clips(segments: List[dict], max_clips: int, model: Optional[str],
+               min_seconds: float = MIN_CLIP_SECONDS, max_seconds: float = MAX_CLIP_SECONDS,
+               content_type: str = "podcast", allow_fallback: Optional[bool] = None,
+               notes: Optional[List[str]] = None) -> tuple:
+    """
+    Picks clip candidates sentence by sentence (see editorial.py) and returns
+    (candidates in priority order, the model that answered most windows).
 
+    Model choice: `model` (empty = OPENROUTER_MODEL); `auto:free` = the free chain. When a model
+    fails and fallback is allowed (CLIPPERX_MODEL_FALLBACK, on by default) the free chain
+    answers instead, and every candidate records which model picked it.
+    Windows that fail on every model are skipped while at least half succeed; `notes` gets a
+    line for each, so the user is told which part of the video was not analyzed.
+    """
+    from app import editorial, jobs
 
-def select_clips(segments: List[dict], max_clips: int, model: Optional[str],
-                 min_seconds: float = 15, max_seconds: float = 90) -> List[dict]:
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise PipelineError("OPENROUTER_API_KEY environment variable is not configured.")
+    if allow_fallback is None:
+        allow_fallback = os.environ.get("CLIPPERX_MODEL_FALLBACK", "1") != "0"
+    model = model or DEFAULT_OPENROUTER_MODEL
+    order = list(FREE_MODEL_CHAIN) if model == AUTO_FREE else [model]
+    if allow_fallback and model != AUTO_FREE:
+        order += [m for m in FREE_MODEL_CHAIN if m != model]
 
-    transcript = "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments)
-    prompt = (
-        CLIP_SELECTION_PROMPT.replace("{max_clips}", str(max_clips))
-        .replace("{length_rule}", length_rule(min_seconds, max_seconds))
-        .replace("{transcript}", transcript)
-    )
-    model_name = model or DEFAULT_OPENROUTER_MODEL
-    content = _complete(api_key, model_name, prompt)
-    from app.candidates import MalformedResponse, parse_model_clips
-
-    try:
-        return parse_model_clips(content)
-    except MalformedResponse:
-        raise PipelineError(f"{model_name} returned malformed clips: {content[:200]}")
-
-
-def pick_clips(segments: List[dict], max_clips: int, model: Optional[str],
-               min_seconds: float = 15, max_seconds: float = 90) -> tuple:
-    """
-    Returns (candidates, model that answered). With AUTO_FREE, tries the free models in
-    FREE_MODEL_CHAIN order: free models have daily limits and get busy, so when one is
-    rate-limited or returns nothing usable the next one answers instead.
-    """
-    if model != AUTO_FREE:
-        return select_clips(segments, max_clips, model, min_seconds, max_seconds), model or DEFAULT_OPENROUTER_MODEL
-    failures = []
-    for candidate in FREE_MODEL_CHAIN:
-        try:
-            clips = select_clips(segments, max_clips, candidate, min_seconds, max_seconds)
-            if clips:
-                return clips, candidate
-            failures.append(f"{candidate}: no clips")
-        except PipelineError as exc:
-            failures.append(str(exc)[:160])
-    raise PipelineError(
-        "Every free model was busy or failed. Try again in a few minutes, or pick a paid model. "
-        + " | ".join(failures)
-    )
+    sentences = editorial.sentence_index(segments)
+    if not sentences:
+        raise PipelineError("The transcript has no sentences to choose from.")
+    parts = editorial.windows(sentences)
+    per_window = max(2, math.ceil(max_clips / len(parts) * 1.5)) if len(parts) > 1 else max_clips
+    candidates: List[dict] = []
+    answered: Dict[str, int] = {}
+    failures: List[str] = []
+    for index, window in enumerate(parts):
+        jobs.report("rank", index / len(parts),
+                    f"Choosing moments, part {index + 1} of {len(parts)}" if len(parts) > 1 else "Choosing moments")
+        by_id = {s["id"]: s for s in window}
+        prompt = editorial.build_prompt(window, per_window, min_seconds, max_seconds, content_type)
+        errors = []
+        for model_name in order:
+            try:
+                items = parse_model_clips(_complete(api_key, model_name, prompt))
+            except PipelineError as exc:
+                errors.append(str(exc)[:160])
+                log.warning("model failed model=%s window=%d error=%s", model_name, index, str(exc)[:200])
+                continue
+            except MalformedResponse:
+                errors.append(f"{model_name}: no usable JSON")
+                continue
+            got = [c for c in (editorial.to_candidate(item, by_id) for item in items) if c]
+            if not got and items:
+                errors.append(f"{model_name}: no valid clips")
+                continue
+            for cand in got:
+                cand["window"] = index
+                cand["model"] = model_name
+            candidates += got
+            answered[model_name] = answered.get(model_name, 0) + 1
+            if model_name != order[0]:
+                log.info("fallback model answered model=%s instead_of=%s window=%d", model_name, order[0], index)
+            break
+        else:
+            failures.append(f"{_timestamp(window[0]['start'])[:8]}-{_timestamp(window[-1]['end'])[:8]}: "
+                            + " | ".join(errors))
+    if not answered or len(failures) > len(parts) / 2:
+        raise PipelineError("No model could pick clips. Try again in a few minutes, or choose another model. "
+                            + " | ".join(failures)[:900])
+    for failure in failures:
+        if notes is not None:
+            notes.append(f"This part of the video was not analyzed: {failure[:200]}")
+    best = max(answered, key=answered.get)
+    if notes is not None and best != order[0]:
+        notes.append(f"{order[0]} did not answer; {best} picked the clips instead.")
+    return editorial.spread(candidates, max_clips, len(parts), extra=max_clips), best
 
 
 def _timestamp(total: float) -> str:
@@ -417,8 +436,6 @@ def _caption_lines(words: List[dict], clip_start: float) -> List[dict]:
     return lines
 
 
-MIN_CLIP_SECONDS = 15
-MAX_CLIP_SECONDS = 90
 
 
 def _broll_ideas(cand: dict, clip_start: float, clip_end: float) -> List[dict]:
@@ -435,12 +452,8 @@ def _broll_ideas(cand: dict, clip_start: float, clip_end: float) -> List[dict]:
     return ideas[:3]
 
 
-SENTENCE_PAUSE = 0.7  # a pause this long ends a sentence even without punctuation
 SNAP_TOLERANCE = 1.5  # seconds a boundary may move outward to reach a sentence edge
 LEAD_PAD, TAIL_PAD = 0.1, 0.3  # breathing room around the first and last word
-_SENTENCE_END = re.compile(r"[.?!…][\"'”’)\]]*$")
-
-
 def parse_ts(value) -> float:
     """'00:01:02.500' -> 62.5 (0.0 when it can't be read)."""
     total = 0.0
@@ -450,21 +463,6 @@ def parse_ts(value) -> float:
     except ValueError:
         return 0.0
     return total
-
-
-def ends_sentence(word: str) -> bool:
-    return bool(_SENTENCE_END.search(word.strip()))
-
-
-def split_sentences(words: List[dict], pause: float = SENTENCE_PAUSE) -> List[tuple]:
-    """[(first_index, last_index)] of each sentence: breaks on . ? ! and on long pauses."""
-    out, first = [], 0
-    for i, w in enumerate(words):
-        nxt = words[i + 1] if i + 1 < len(words) else None
-        if nxt is None or ends_sentence(w["word"]) or nxt["start"] - w["end"] > pause:
-            out.append((first, i))
-            first = i + 1
-    return out
 
 
 def _snap_to_sentences(words: List[dict], sentences: List[tuple], lo: float, hi: float,
@@ -496,7 +494,8 @@ def _snap_to_sentences(words: List[dict], sentences: List[tuple], lo: float, hi:
 
 
 def build_clips(candidates: List[dict], segments: List[dict], duration: float,
-                min_seconds: float = MIN_CLIP_SECONDS, max_seconds: float = MAX_CLIP_SECONDS) -> List[dict]:
+                min_seconds: float = MIN_CLIP_SECONDS, max_seconds: float = MAX_CLIP_SECONDS,
+                max_count: Optional[int] = None) -> List[dict]:
     """
     Turns model picks into clips. Higher-scored picks keep their range; lower-scored picks
     are trimmed to the free space. Every clip is then snapped to whole sentences (starts on
@@ -518,11 +517,14 @@ def build_clips(candidates: List[dict], segments: List[dict], duration: float,
             continue
         score = cand.get("final_score", cand.get("virality_score"))
         picks.append((max(0.0, start), end, cand, coerce_score(score)))
-    picks.sort(key=lambda p: p[3], reverse=True)
+    # editorial.spread() sets `priority` (score order with a per-window cap); otherwise by score
+    picks.sort(key=lambda p: (p[2].get("priority", float("inf")), -p[3]))
 
     kept_ranges: List[tuple] = []
     built = []
     for start, end, cand, score in picks:
+        if max_count is not None and len(built) >= max_count:
+            break
         lo, hi = start, end
         # Trim against every already-kept clip; the model often pads neighbours into each other
         for k_start, k_end in kept_ranges:
@@ -560,11 +562,17 @@ def build_clips(candidates: List[dict], segments: List[dict], duration: float,
             "broll_ideas": _broll_ideas(cand, clip_start, clip_end),
         }
         for key in ("rubric", "final_score", "confidence", "needs_review", "review_reasons",
-                    "hook_line", "description", "hashtags", "explanation", "model"):
+                    "hook_line", "description", "hashtags", "explanation", "model", "lead_in_cut"):
             if key in cand:
-                clip[key] = cand[key]
+                clip[key] = list(cand[key]) if isinstance(cand[key], list) else cand[key]
+        if abs(clip_start - start) > 2.0 or abs(clip_end - end) > 2.0:
+            clip["review_reasons"] = clip.get("review_reasons", []) + [
+                "Boundaries moved to whole sentences or away from another clip; check the start and end"
+            ]
+            clip["needs_review"] = True
         built.append(clip)
 
+    built.sort(key=lambda c: c.get("final_score", c["virality_score"]), reverse=True)
     for i, clip in enumerate(built, start=1):
         clip["clip_id"] = i
     return built

@@ -52,7 +52,7 @@ import {
   uploadVideo,
   type JobStatus,
 } from '@/lib/api';
-import { progressFromJob, type ContentType, type PipelineProgress } from '@/lib/pipeline';
+import { CONTENT_TYPES, progressFromJob, type ContentType, type PipelineProgress } from '@/lib/pipeline';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -76,6 +76,8 @@ const IS_DESKTOP = process.env.NEXT_PUBLIC_CLIPPERX_DESKTOP === '1';
 
 // Clip pickers for the transcript engine (ids from https://openrouter.ai/models)
 const OPENROUTER_MODELS: { id: string; label: string; free: boolean }[] = [
+  // '' = the server's configured default (OPENROUTER_MODEL), with the free chain as fallback
+  { id: '', label: 'Server default', free: true },
   // auto:free tries the backend's free-model chain in order and falls back when one is busy
   { id: 'auto:free', label: 'Best free model (auto)', free: true },
   { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra: fuller stories', free: true },
@@ -260,7 +262,8 @@ async function renderAndSaveClip(
   await appendExportLayout(form, options.exportLayout);
   appendCampaignOptions(form, options.exportLayout, clip.title);
   if (clip.segments?.length) form.append('segments_json', JSON.stringify(clip.segments));
-  if (options.exportLayout.hookLine) form.append('hook_text', clip.title);
+  // The model's on-screen hook line when it wrote a usable one, otherwise the title
+  if (options.exportLayout.hookLine) form.append('hook_text', clip.hook_line || clip.title);
   for (const insert of options.broll) form.append('broll', insert.file, insert.file.name);
   form.append(
     'broll_json',
@@ -698,6 +701,11 @@ function MinimalVerticalClipCard({
             className="pointer-events-auto rounded-md bg-black/60 px-2 py-1 text-[11px] font-semibold text-white tabular-nums cursor-pointer hover:bg-black/75"
           >
             {clip.from_timestamps ? 'Your pick' : `Score ${clip.virality_score}`}
+            {clip.needs_review && !clip.from_timestamps && (
+              <span className="text-amber-300" title={(clip.review_reasons ?? []).join('\n')}>
+                {' '}· Check
+              </span>
+            )}
           </button>
           <span className="rounded-md bg-black/60 px-2 py-1 text-[11px] font-semibold text-white tabular-nums">
             {formatClock(clip.duration_seconds)}
@@ -1151,6 +1159,8 @@ export default function ClipperStudio() {
   const [sourceVideoId, setSourceVideoId] = useState<string | null>(null);
   const [sourceDuration, setSourceDuration] = useState<number>(0);
   const [pickedBy, setPickedBy] = useState<string>('');
+  // Problems the backend reported but recovered from (a skipped part, a fallback model)
+  const [runWarnings, setRunWarnings] = useState<string[]>([]);
   const [pipelineError, setPipelineError] = useState<string | null>(null);
   const [maxClips, setMaxClips] = useState<number>(10);
   // Exact moments to clip (e.g. from a campaign brief); when set, the AI doesn't pick
@@ -1281,6 +1291,7 @@ export default function ClipperStudio() {
     setSourceVideoId(null);
     setSourceDuration(0);
     setPickedBy('');
+    setRunWarnings([]);
     setBrollByClip({});
     setBatchSelectedClipIds([]);
     setActiveModal(null);
@@ -1311,7 +1322,13 @@ export default function ClipperStudio() {
         videoId = uploaded.video_id;
       }
 
-      type AnalysisResult = { clips: ViralClipSegment[]; video_id?: string | null; duration_seconds?: number; model?: string };
+      type AnalysisResult = {
+        clips: ViralClipSegment[];
+        video_id?: string | null;
+        duration_seconds?: number;
+        model?: string;
+        warnings?: string[];
+      };
       let data: AnalysisResult;
       if (geminiReadsLink) {
         setProgress({ step: 2, fraction: null, label: 'Gemini is watching the video' });
@@ -1352,6 +1369,7 @@ export default function ClipperStudio() {
       setSourceVideoId(data.video_id ?? null);
       setSourceDuration(Number(data.duration_seconds) || 0);
       setPickedBy(typeof data.model === 'string' ? data.model : '');
+      setRunWarnings(Array.isArray(data.warnings) ? data.warnings.map(String) : []);
       setStep('results');
     } catch (err: unknown) {
       const cancelled = abort.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
@@ -1780,6 +1798,13 @@ export default function ClipperStudio() {
                     </span>
                   )}
                 </p>
+                {runWarnings.length > 0 && (
+                  <ul className="mt-2 text-xs text-ink-muted list-disc pl-4 space-y-0.5" aria-label="Notes from this run">
+                    {runWarnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
 
@@ -2028,6 +2053,26 @@ export default function ClipperStudio() {
                 </div>
 
                 <div className="space-y-1.5">
+                  <label htmlFor="content-type" className="text-xs font-medium text-ink block">
+                    What kind of video is it?
+                  </label>
+                  <select
+                    id="content-type"
+                    value={contentType}
+                    onChange={(e) => setContentType(e.target.value as ContentType)}
+                    className="w-full h-9 px-3 rounded-xl bg-canvas border border-line text-xs text-ink focus:outline-none focus:border-line"
+                  >
+                    {CONTENT_TYPES.map((t) => (
+                      <option key={t.id} value={t.id}>{t.label}</option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-ink-subtle">
+                    Changes what counts as a good moment: a full answer in an interview, one complete
+                    tip in a tutorial, a reaction with its cause in a reaction video.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
                   <label className="text-xs font-medium text-ink block">
                     Analysis engine
                   </label>
@@ -2038,7 +2083,7 @@ export default function ClipperStudio() {
                     }
                     className="w-full h-9 px-3 rounded-xl bg-canvas border border-line text-xs text-ink focus:outline-none focus:border-line"
                   >
-                    <option value="transcript">Transcript (Whisper + OpenRouter)</option>
+                    <option value="transcript">Transcript (Whisper + OpenRouter), recommended</option>
                     <option value="gemini">Gemini watches the video</option>
                     <option value="gameplay">Gameplay highlights (no speech, free)</option>
                   </select>
@@ -2077,8 +2122,8 @@ export default function ClipperStudio() {
                       </optgroup>
                     </select>
                     <p className="text-[11px] text-ink-subtle">
-                      Free models have a daily limit and can be busy; auto switches to the next
-                      free one when that happens.
+                      If the chosen model fails or is busy, a free model answers instead, and the
+                      results say which model picked the clips.
                     </p>
                   </div>
                 )}

@@ -60,6 +60,22 @@ export interface ViralClipSegment {
   from_timestamps?: boolean;
   /** Parts to keep, in seconds from start_time, when the clip jumps over something */
   segments?: [number, number][] | null;
+  /** Editorial rubric the model filled, 0-10 per criterion (hook, emotion, ...) */
+  rubric?: Record<string, number>;
+  /** Weighted rubric score computed by the backend, 0-100 (a heuristic, not a view forecast) */
+  final_score?: number;
+  confidence?: number;
+  needs_review?: boolean;
+  review_reasons?: string[];
+  /** On-screen hook text (max 8 words, not a transcript copy) */
+  hook_line?: string;
+  description?: string;
+  hashtags?: string[];
+  explanation?: string;
+  /** The model that picked this clip */
+  model?: string;
+  /** The model's slow opening sentences were cut so the clip starts on its hook */
+  lead_in_cut?: boolean;
 }
 
 export interface VerticalShortPlayerProps {

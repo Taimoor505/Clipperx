@@ -82,8 +82,8 @@ export const DEFAULT_CAMPAIGN_OPTIONS: CampaignOptions = {
   musicDuck: true,
   intro: null,
   outro: null,
-  minSeconds: 15,
-  maxSeconds: 90,
+  minSeconds: 18,
+  maxSeconds: 45,
   hashtags: '',
   tagsYoutube: '',
   tagsInstagram: '',
@@ -808,7 +808,9 @@ export function PresetBar<T>({
 // --- Post caption --------------------------------------------------------------------------
 
 function postText(clip: ViralClipSegment, o: CampaignOptions, tags: string): string {
-  return [clip.title, '', [o.hashtags.trim(), tags.trim()].filter(Boolean).join(' ')].join('\n').trim();
+  // The model's description and hashtags come first; the campaign's required tags are added
+  const hashtags = [...(clip.hashtags ?? []), o.hashtags.trim(), tags.trim()].filter(Boolean).join(' ');
+  return [clip.title, clip.description ?? '', hashtags].filter(Boolean).join('\n\n').trim();
 }
 
 function CopyBox({ label, initial }: { label: string; initial: string }) {

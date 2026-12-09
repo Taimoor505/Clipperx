@@ -36,7 +36,7 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh c
         f"Original error: {_exc}"
     )
 
-from app import (candidates, config, edits, gameplay_highlights, jobs, reframe, security, storage,
+from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, reframe, security, storage,
                  transcript_pipeline)
 
 config.setup_logging()
@@ -72,37 +72,49 @@ app.add_middleware(
     expose_headers=["X-ClipperX-Layout", "X-ClipperX-QA"],
 )
 
-GEMINI_CLIP_DETECTION_PROMPT = """Analyze the attached long-form video track. Identify 3 to 10 high-engagement, standalone segments that meet the following criteria:
-1. Duration: Strictly between 30 and 60 seconds per clip.
-2. Hook (0–5 seconds): Starts with a strong statement, surprising fact, controversial opinion, or emotional reaction.
-3. Standalone Context: The clip must tell a complete story or deliver a clear value point without requiring context from the rest of the full video.
-4. Clean Cut Boundaries: Ensure start and end timestamps align with sentence pauses (do not cut mid-word).
-5. Word-Level Timestamps: Break each caption phrase into word-level timing offsets ("word", "start_time", "end_time" in seconds relative to clip start).
+GEMINI_CLIP_DETECTION_PROMPT = """Watch the attached long video. It is {content_guidance}
 
-Return ONLY a raw JSON array matching this format:
+Find up to {max_clips} standalone segments that work as vertical short clips:
+1. Duration: between {min_seconds:g} and {max_seconds:g} seconds per clip.
+2. Hook: the first seconds open with a strong statement, surprising fact, opinion or reaction.
+3. Standalone: a viewer who has not seen the rest understands it; no unexplained references.
+4. Structure: opening, development and payoff. End on a finished thought, never before the conclusion.
+5. Boundaries: start and end at sentence pauses, never mid-word.
+6. Word timings: break each caption line into words ("word", "start_time", "end_time" in seconds from the clip start).
+
+Score every clip 0-10 on: hook, emotion, curiosity, standalone, payoff, shareability, visual, ending.
+Be strict: 5 is average, 8 or more is rare. confidence: 0-1, how sure you are the clip works alone.
+Also write: title (max 8 words), hook_line (on-screen text, max 8 words, not copied from the speech),
+description (1-2 sentences), hashtags (3-5), explanation (why it works or what is weak).
+
+Return ONLY a raw JSON array in this format:
 [
-  {
+  {{
     "clip_id": 1,
-    "title": "Catchy Hook Title",
+    "title": "Catchy title",
     "start_time": "00:04:12.500",
-    "end_time": "00:04:58.200",
-    "duration_seconds": 45.7,
-    "virality_score": 92,
-    "hook_transcript": "First 5 seconds of spoken text",
-    "reasoning": "Why this moment is highly engaging",
+    "end_time": "00:04:48.200",
+    "duration_seconds": 35.7,
+    "scores": {{"hook": 7, "emotion": 6, "curiosity": 7, "standalone": 8, "payoff": 7, "shareability": 6, "visual": 6, "ending": 8}},
+    "confidence": 0.7,
+    "hook_transcript": "First sentence spoken",
+    "hook_line": "On-screen hook",
+    "description": "Post text",
+    "hashtags": ["#example"],
+    "explanation": "Why this moment works",
     "transcript_lines": [
-      {
+      {{
         "start_offset": 0.0,
         "end_offset": 3.2,
         "text": "Spoken caption line",
         "words": [
-          {"word": "Spoken", "start_time": 0.0, "end_time": 0.55},
-          {"word": "caption", "start_time": 0.55, "end_time": 1.15},
-          {"word": "line", "start_time": 1.15, "end_time": 1.60}
+          {{"word": "Spoken", "start_time": 0.0, "end_time": 0.55}},
+          {{"word": "caption", "start_time": 0.55, "end_time": 1.15}},
+          {{"word": "line", "start_time": 1.15, "end_time": 1.60}}
         ]
-      }
+      }}
     ]
-  }
+  }}
 ]
 """
 
@@ -169,9 +181,9 @@ def build_clip_prompt(
     word_timing: bool,
     title: str,
     duration: Optional[float],
-    content_type: str = "talking",
-    min_seconds: float = 15,
-    max_seconds: float = 60,
+    content_type: str = "podcast",
+    min_seconds: float = 18,
+    max_seconds: float = 45,
 ) -> str:
     if content_type == "gameplay":
         prompt = GAMEPLAY_CLIP_DETECTION_PROMPT.format(
@@ -185,11 +197,9 @@ def build_clip_prompt(
             )
         return prompt + "Spread clips across the whole video. Order them from highest to lowest virality_score."
 
-    prompt = GEMINI_CLIP_DETECTION_PROMPT.replace(
-        "Identify 3 to 10 high-engagement",
-        f"Identify as many qualifying high-engagement (up to {max_clips})"
-        if max_clips > 10
-        else f"Identify up to {max_clips} high-engagement",
+    prompt = GEMINI_CLIP_DETECTION_PROMPT.format(
+        content_guidance=editorial.CONTENT_GUIDANCE.get(content_type, editorial.CONTENT_GUIDANCE["podcast"]),
+        max_clips=max_clips, min_seconds=min_seconds, max_seconds=max_seconds,
     )
     if not word_timing:
         prompt += (
@@ -201,12 +211,9 @@ def build_clip_prompt(
         prompt += (
             f"Total Duration: {duration:.1f} seconds "
             f"(all timestamps must fall between 00:00:00.000 and {seconds_to_timestamp(duration)}).\n"
-            "If the video is shorter than 30 seconds, return one clip covering the whole video.\n"
+            f"If the video is shorter than {min_seconds:g} seconds, return one clip covering the whole video.\n"
         )
-    prompt += (
-        "Clips must not overlap each other. Spread them across the whole video.\n"
-        "Order clips from highest to lowest virality_score."
-    )
+    prompt += "Clips must not overlap each other. Spread them across the whole video."
     return prompt
 
 
@@ -319,8 +326,8 @@ def resolve_source(video: Optional[UploadFile], video_id: Optional[str]) -> tupl
 
 
 def resolve_model(requested: Optional[str]) -> str:
-    """GEMINI_MODEL env var overrides whatever model the UI requests."""
-    return os.environ.get("GEMINI_MODEL") or requested or "gemini-flash-latest"
+    """The model the user chose; GEMINI_MODEL is only the default when they chose none."""
+    return (requested or "").strip() or os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
 
 
 def run_ffmpeg(cmd: List[str], cwd: Optional[Path] = None) -> None:
@@ -677,11 +684,11 @@ async def health_check():
 def analyze_uploaded_video(
     video: Optional[UploadFile] = File(None),
     video_id: Optional[str] = Form(None),
-    selectedModel: str = Form("gemini-flash-latest"),
+    selectedModel: str = Form(""),
     max_clips: int = Form(10),
-    content_type: str = Form("talking"),  # "gameplay": no speech, pick on-screen events
-    min_seconds: float = Form(15),
-    max_seconds: float = Form(60),
+    content_type: str = Form("podcast"),  # "gameplay": no speech, pick on-screen events
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
 ):
     """
     Uploads the real video to the Gemini Files API, detects viral clips with word-level
@@ -809,8 +816,8 @@ def analyze_with_transcript(
     llm_model: str = Form(transcript_pipeline.DEFAULT_OPENROUTER_MODEL),
     max_clips: int = Form(10),
     vocabulary: str = Form(""),  # names/terms, comma separated: guests, brands, shows
-    min_seconds: float = Form(15),  # the campaign's clip length rules
-    max_seconds: float = Form(90),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),  # the campaign's clip length rules
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
     content_type: str = Form("podcast"),
 ):
     """
@@ -841,13 +848,15 @@ def analyze_with_transcript(
             raise HTTPException(status_code=422, detail="No speech was found in this video.")
         jobs.report("rank", None, "Choosing the strongest moments")
         started = time.time()
+        notes: List[str] = []
         candidates, llm_model = transcript_pipeline.pick_clips(
-            segments, max_clips, llm_model, min_seconds, max_seconds
+            segments, max_clips, llm_model, min_seconds, max_seconds,
+            content_type=content_type, notes=notes,
         )
         select_seconds = time.time() - started
         jobs.report("build", None, "Snapping clips to whole sentences")
         clips = transcript_pipeline.build_clips(
-            candidates, segments, duration, min_seconds, max_seconds
+            candidates, segments, duration, min_seconds, max_seconds, max_count=max_clips
         )
     except transcript_pipeline.PipelineError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -859,6 +868,8 @@ def analyze_with_transcript(
     return {
         "clips": clips,
         "model": llm_model,
+        "warnings": notes,
+        "score_weights": editorial.load_weights(),
         "video_id": video_id,
         "duration_seconds": duration,
         "timings": {
@@ -951,7 +962,7 @@ def start_analysis_job(
     llm_model: str = Form(""),
     vocabulary: str = Form(""),
     timestamps: str = Form(""),
-    selectedModel: str = Form("gemini-flash-latest"),
+    selectedModel: str = Form(""),
     content_type: str = Form("podcast"),
 ):
     """
@@ -1034,11 +1045,11 @@ app.include_router(build_download_router(downloads), prefix="/api/downloads")
 @app.post("/api/analyze-url")
 def analyze_youtube_url(
     url: str = Form(...),
-    selectedModel: str = Form("gemini-flash-latest"),
+    selectedModel: str = Form(""),
     max_clips: int = Form(10),
-    content_type: str = Form("talking"),
-    min_seconds: float = Form(15),
-    max_seconds: float = Form(60),
+    content_type: str = Form("podcast"),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
 ):
     """
     Detects clips in a public YouTube video. Gemini fetches the video itself, so nothing is
