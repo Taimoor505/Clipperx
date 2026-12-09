@@ -223,7 +223,14 @@ type ExportLayout = {
   bannerPosition: 'bottom' | 'top' | 'background';
   logoDataUrl: string | null;
   logoName: string;
-  logoPosition: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  logoPosition:
+    | 'top-left'
+    | 'top-right'
+    | 'bottom-left'
+    | 'bottom-right'
+    | 'top-center'
+    | 'center'
+    | 'bottom-center';
   logoSize: number; // share of canvas width
   logoOpacity: number;
   hookLine: boolean; // clip title as a boxed line at the top for the first 3 seconds
@@ -2424,6 +2431,9 @@ export default function ClipperStudio() {
                             <option value="top-right">Top right</option>
                             <option value="bottom-left">Bottom left</option>
                             <option value="bottom-right">Bottom right</option>
+                            <option value="top-center">Top center</option>
+                            <option value="center">Center</option>
+                            <option value="bottom-center">Bottom center</option>
                           </select>
                           <button
                             type="button"
