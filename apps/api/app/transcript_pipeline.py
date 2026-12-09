@@ -105,6 +105,10 @@ def transcribe(video_path: Path, workdir: Path, vocabulary: Optional[List[str]] 
     with wave.open(str(audio_path), "rb") as wav:
         pcm = wav.readframes(wav.getnframes())
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    audio_seconds = max(1e-6, len(samples) / 16000)
+    from app import jobs
+
+    jobs.report("transcribe", 0.0, "Transcribing speech")
 
     # Names and terms the user listed (guests, brands) steer Whisper's spelling
     terms = ", ".join(vocabulary or [])
@@ -116,7 +120,8 @@ def transcribe(video_path: Path, workdir: Path, vocabulary: Optional[List[str]] 
         hotwords=terms or None,
     )
     result = []
-    for seg in segments:
+    for seg in segments:  # a generator: each segment is decoded as we iterate
+        jobs.report("transcribe", float(seg.end) / audio_seconds, "Transcribing speech")
         words = []
         for w in seg.words or []:
             if not w.word.strip():
@@ -223,9 +228,9 @@ def build_timestamp_clips(moments: List[dict], segments: List[dict], duration: f
 
 
 def _transcript_dir() -> Path:
-    # Next to the Whisper model on the persistent volume when there is one
-    base = os.environ.get("TRANSCRIPT_CACHE_DIR") or os.path.join(os.environ.get("HF_HOME", "/tmp"), "transcripts")
-    path = Path(base)
+    from app import config
+
+    path = config.TRANSCRIPT_DIR
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -349,11 +354,11 @@ def select_clips(segments: List[dict], max_clips: int, model: Optional[str],
     )
     model_name = model or DEFAULT_OPENROUTER_MODEL
     content = _complete(api_key, model_name, prompt)
-    # Some models wrap JSON in prose or code fences; take the outermost object
-    start, end = content.find("{"), content.rfind("}")
+    from app.candidates import MalformedResponse, parse_model_clips
+
     try:
-        return json.loads(content[start : end + 1])["clips"]
-    except (ValueError, KeyError, TypeError):
+        return parse_model_clips(content)
+    except MalformedResponse:
         raise PipelineError(f"{model_name} returned malformed clips: {content[:200]}")
 
 
@@ -430,66 +435,135 @@ def _broll_ideas(cand: dict, clip_start: float, clip_end: float) -> List[dict]:
     return ideas[:3]
 
 
+SENTENCE_PAUSE = 0.7  # a pause this long ends a sentence even without punctuation
+SNAP_TOLERANCE = 1.5  # seconds a boundary may move outward to reach a sentence edge
+LEAD_PAD, TAIL_PAD = 0.1, 0.3  # breathing room around the first and last word
+_SENTENCE_END = re.compile(r"[.?!…][\"'”’)\]]*$")
+
+
+def parse_ts(value) -> float:
+    """'00:01:02.500' -> 62.5 (0.0 when it can't be read)."""
+    total = 0.0
+    try:
+        for part in str(value).strip().split(":"):
+            total = total * 60 + float(part)
+    except ValueError:
+        return 0.0
+    return total
+
+
+def ends_sentence(word: str) -> bool:
+    return bool(_SENTENCE_END.search(word.strip()))
+
+
+def split_sentences(words: List[dict], pause: float = SENTENCE_PAUSE) -> List[tuple]:
+    """[(first_index, last_index)] of each sentence: breaks on . ? ! and on long pauses."""
+    out, first = [], 0
+    for i, w in enumerate(words):
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if nxt is None or ends_sentence(w["word"]) or nxt["start"] - w["end"] > pause:
+            out.append((first, i))
+            first = i + 1
+    return out
+
+
+def _snap_to_sentences(words: List[dict], sentences: List[tuple], lo: float, hi: float,
+                       floor: float, ceiling: float, max_seconds: float) -> Optional[tuple]:
+    """
+    The longest run of whole sentences inside [lo, hi] (each edge may move outward by up to
+    SNAP_TOLERANCE, never past floor/ceiling), shortened from the end to fit max_seconds.
+    Returns (first_word_index, last_word_index) or None when no whole sentence fits.
+    """
+    lo_limit = max(floor, lo - SNAP_TOLERANCE)
+    hi_limit = min(ceiling, hi + SNAP_TOLERANCE)
+    inside = [(a, b) for a, b in sentences
+              if words[a]["start"] >= lo_limit - 1e-6 and words[b]["end"] <= hi_limit + 1e-6]
+    if not inside:
+        return None
+    # Prefer starting at the sentence nearest the requested start (not a whole sentence early)
+    first = min(range(len(inside)), key=lambda k: (abs(words[inside[k][0]]["start"] - lo), k))
+    last = max(range(first, len(inside)),
+               key=lambda k: (-abs(words[inside[k][1]]["end"] - hi), k))
+    run = inside[first:last + 1]
+    # Sentences must be contiguous: a gap means another clip's sentence sits in between
+    while len(run) > 1 and any(run[k + 1][0] != run[k][1] + 1 for k in range(len(run) - 1)):
+        run = run[:-1]
+    while run and words[run[-1][1]]["end"] - words[run[0][0]]["start"] > max_seconds:
+        run = run[:-1]
+    if not run:
+        return None
+    return run[0][0], run[-1][1]
+
+
 def build_clips(candidates: List[dict], segments: List[dict], duration: float,
                 min_seconds: float = MIN_CLIP_SECONDS, max_seconds: float = MAX_CLIP_SECONDS) -> List[dict]:
     """
-    Resolves overlaps (higher score keeps its range, lower-scored picks are trimmed to the
-    free space), snaps to real word boundaries, keeps clips within min/max seconds (a long one
-    ends at its last sentence that fits), and attaches Whisper captions.
+    Turns model picks into clips. Higher-scored picks keep their range; lower-scored picks
+    are trimmed to the free space. Every clip is then snapped to whole sentences (starts on
+    a sentence start, ends on a sentence end), kept within min/max seconds by dropping
+    trailing sentences, and given Whisper captions. A pick that can't be snapped is dropped.
+    Bad items (missing or non-numeric times, non-dict entries) are skipped, never fatal.
     """
-    all_words = [w for s in segments for w in s["words"]]
-    picks = []
-    for cand in candidates:
-        try:
-            picks.append((float(cand["start_seconds"]), float(cand["end_seconds"]), cand))
-        except (KeyError, TypeError, ValueError):
-            continue
-    picks.sort(key=lambda p: int(p[2].get("virality_score") or 0), reverse=True)
+    from app.candidates import coerce_number, coerce_score
 
-    kept_ranges, built = [], []
-    for start, end, cand in picks:
-        original_start = start
+    all_words = [w for s in segments for w in s.get("words") or []]
+    sentences = split_sentences(all_words) if all_words else []
+    picks = []
+    for cand in candidates or []:
+        if not isinstance(cand, dict):
+            continue
+        start = coerce_number(cand.get("start_seconds"))
+        end = coerce_number(cand.get("end_seconds"))
+        if start is None or end is None or end - start < 1:
+            continue
+        score = cand.get("final_score", cand.get("virality_score"))
+        picks.append((max(0.0, start), end, cand, coerce_score(score)))
+    picks.sort(key=lambda p: p[3], reverse=True)
+
+    kept_ranges: List[tuple] = []
+    built = []
+    for start, end, cand, score in picks:
+        lo, hi = start, end
         # Trim against every already-kept clip; the model often pads neighbours into each other
         for k_start, k_end in kept_ranges:
-            if k_start <= start < k_end:
-                start = k_end
-            if start < k_start < end:
-                end = k_start
-        words = [w for w in all_words if w["start"] >= start - 0.05 and w["end"] <= end + 0.5]
-        if not words:
+            if k_start <= lo < k_end:
+                lo = k_end
+            if lo < k_start < hi:
+                hi = k_start
+        if hi - lo < 1:
             continue
-        if words[-1]["end"] - words[0]["start"] > max_seconds:
-            limit = words[0]["start"] + max_seconds - 0.4
-            fitting = [w for w in words if w["end"] <= limit]
-            sentence_ends = [i for i, w in enumerate(fitting)
-                             if w["word"].strip()[-1:] in ".?!" and w["end"] - words[0]["start"] >= min_seconds]
-            words = fitting[: sentence_ends[-1] + 1] if sentence_ends else fitting
-            if not words:
-                continue
-        clip_start = max(0.0, words[0]["start"] - 0.1)
-        clip_end = words[-1]["end"] + 0.3
-        if duration:
-            clip_end = min(duration, clip_end)
+        floor = max([k_end for _, k_end in kept_ranges if k_end <= lo + 1e-6], default=0.0)
+        ceiling = min([k_start for k_start, _ in kept_ranges if k_start >= hi - 1e-6],
+                      default=duration or float("inf"))
+        span = _snap_to_sentences(all_words, sentences, lo, hi, floor, ceiling, max_seconds)
+        if span is None:
+            continue
+        words = all_words[span[0]:span[1] + 1]
+        clip_start = max(floor, words[0]["start"] - LEAD_PAD, 0.0)
+        clip_end = min(ceiling, words[-1]["end"] + TAIL_PAD)
         if clip_end - clip_start < min_seconds:
             continue
         kept_ranges.append((clip_start, clip_end))
         lines = _caption_lines(words, clip_start)
         hook = str(cand.get("hook_transcript") or "")
-        if start != original_start or not hook:
-            hook = lines[0]["text"]  # the model's hook was cut off by trimming
-        built.append(
-            {
-                "title": str(cand.get("title") or "Untitled clip"),
-                "start_time": _timestamp(clip_start),
-                "end_time": _timestamp(clip_end),
-                "duration_seconds": round(clip_end - clip_start, 2),
-                "virality_score": max(0, min(100, int(cand.get("virality_score") or 0))),
-                "hook_transcript": hook,
-                "reasoning": str(cand.get("reasoning") or ""),
-                "transcript_lines": lines,
-                "broll_ideas": _broll_ideas(cand, clip_start, clip_end),
-            }
-        )
+        if abs(clip_start - start) > 1.0 or not hook:
+            hook = lines[0]["text"]  # the model's hook line is no longer the opening
+        clip = {
+            "title": str(cand.get("title") or "Untitled clip")[:200],
+            "start_time": _timestamp(clip_start),
+            "end_time": _timestamp(clip_end),
+            "duration_seconds": round(clip_end - clip_start, 2),
+            "virality_score": int(round(score)),
+            "hook_transcript": hook,
+            "reasoning": str(cand.get("reasoning") or ""),
+            "transcript_lines": lines,
+            "broll_ideas": _broll_ideas(cand, clip_start, clip_end),
+        }
+        for key in ("rubric", "final_score", "confidence", "needs_review", "review_reasons",
+                    "hook_line", "description", "hashtags", "explanation", "model"):
+            if key in cand:
+                clip[key] = cand[key]
+        built.append(clip)
 
     for i, clip in enumerate(built, start=1):
         clip["clip_id"] = i

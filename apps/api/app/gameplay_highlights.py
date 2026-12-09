@@ -293,6 +293,9 @@ def rank_with_vision(video: Path, candidates: List[dict],
 
 def analyze(video: Path, duration: float, max_clips: int, min_seconds: float,
             max_seconds: float, use_ai: bool = True) -> dict:
+    from app import jobs
+
+    jobs.report("signals", None, "Measuring sound and motion")
     loud, motion, brightness = _signals(video, duration)
     score = _score(loud, motion, brightness)
     duration = duration or len(score) * STEP
@@ -304,6 +307,7 @@ def analyze(video: Path, duration: float, max_clips: int, min_seconds: float,
     top = max(c["strength"] for c in candidates)
     for c in candidates:
         c["signal_score"] = int(round(40 + 55 * c["strength"] / top))
+    jobs.report("rank", None, "Ranking the candidate moments")
     model = rank_with_vision(video, candidates) if use_ai else None
     for c in candidates:
         ai = c.get("ai_score")

@@ -42,10 +42,17 @@ import {
   PresetBar,
   appendCampaignOptions,
 } from './CampaignSettings';
+import { detectContextualEmojis } from '@/lib/python-script';
 import {
-  STREAMLIT_APP_PY_CODE,
-  detectContextualEmojis,
-} from '@/lib/python-script';
+  API_BASE,
+  apiFetch,
+  downloadFromLink,
+  getAccessKey,
+  setAccessKey,
+  runAnalysisJob,
+  uploadVideo,
+  type JobStatus,
+} from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -57,136 +64,13 @@ type ActiveModalType =
   | 'style'
   | 'insights'
   | 'audio'
-  | 'publish'
   | 'settings'
   | 'broll'
   | 'post'
   | null;
 
-const INITIAL_DEMO_CLIPS: ViralClipSegment[] = [
-  {
-    clip_id: 1,
-    title: 'Why 90% of AI Video Pipelines Fail at Frame Pacing',
-    start_time: '00:04:12.500',
-    end_time: '00:04:58.200',
-    duration_seconds: 45.7,
-    virality_score: 96,
-    hook_transcript:
-      'Stop cutting short-form video on fixed time intervals—you are destroying the speaker cadence.',
-    reasoning:
-      'Opens with a contrarian technical hook in the first 3.5 seconds and lands on clean sentence boundaries.',
-    transcript_lines: [
-      {
-        start_offset: 0.0,
-        end_offset: 4.5,
-        text: 'Stop cutting viral video on fixed time intervals',
-        words: [
-          { word: 'Stop', start_time: 0.0, end_time: 0.5 },
-          { word: 'cutting', start_time: 0.5, end_time: 1.1 },
-          { word: 'viral', start_time: 1.1, end_time: 1.7 },
-          { word: 'video', start_time: 1.7, end_time: 2.3 },
-          { word: 'on', start_time: 2.3, end_time: 2.6 },
-          { word: 'fixed', start_time: 2.6, end_time: 3.1 },
-          { word: 'time', start_time: 3.1, end_time: 3.7 },
-          { word: 'intervals', start_time: 3.7, end_time: 4.5 },
-        ],
-      },
-      {
-        start_offset: 4.5,
-        end_offset: 9.2,
-        text: 'Wait for the natural sentence pause before punching in',
-        words: [
-          { word: 'Wait', start_time: 4.5, end_time: 5.0 },
-          { word: 'for', start_time: 5.0, end_time: 5.3 },
-          { word: 'the', start_time: 5.3, end_time: 5.6 },
-          { word: 'natural', start_time: 5.6, end_time: 6.3 },
-          { word: 'sentence', start_time: 6.3, end_time: 7.0 },
-          { word: 'pause', start_time: 7.0, end_time: 7.6 },
-          { word: 'before', start_time: 7.6, end_time: 8.2 },
-          { word: 'punching', start_time: 8.2, end_time: 8.8 },
-          { word: 'in', start_time: 8.8, end_time: 9.2 },
-        ],
-      },
-      {
-        start_offset: 9.2,
-        end_offset: 14.0,
-        text: 'That single 1.12x zoom resets viewer attention span',
-        words: [
-          { word: 'That', start_time: 9.2, end_time: 9.7 },
-          { word: 'single', start_time: 9.7, end_time: 10.3 },
-          { word: '1.12x', start_time: 10.3, end_time: 11.0 },
-          { word: 'zoom', start_time: 11.0, end_time: 11.6 },
-          { word: 'resets', start_time: 11.6, end_time: 12.3 },
-          { word: 'viewer', start_time: 12.3, end_time: 12.9 },
-          { word: 'attention', start_time: 12.9, end_time: 13.5 },
-          { word: 'span', start_time: 13.5, end_time: 14.0 },
-        ],
-      },
-    ],
-  },
-  {
-    clip_id: 2,
-    title: 'The 3-Second Visual Reset Rule Used by Top Creators',
-    start_time: '00:11:05.000',
-    end_time: '00:11:44.800',
-    duration_seconds: 39.8,
-    virality_score: 92,
-    hook_transcript:
-      'Every 4 seconds without a visual change costs you 18% of your cold TikTok audience.',
-    reasoning:
-      'Quantifies retention loss immediately with a hard metric and explains the 1.12x punch-in zoom technique.',
-    transcript_lines: [
-      {
-        start_offset: 0.0,
-        end_offset: 4.8,
-        text: 'Every 4 seconds without a cut costs 18% retention',
-      },
-      {
-        start_offset: 4.8,
-        end_offset: 9.6,
-        text: 'Alternate 1.0x and 1.12x scale on key spoken hooks',
-      },
-      {
-        start_offset: 9.6,
-        end_offset: 14.4,
-        text: 'Pair it with sidechain audio ducking for clean speech',
-      },
-    ],
-  },
-  {
-    clip_id: 3,
-    title: 'How Dual-Layer Gaussian Blur Beats Static Cropping',
-    start_time: '00:18:20.100',
-    end_time: '00:19:08.500',
-    duration_seconds: 48.4,
-    virality_score: 88,
-    hook_transcript:
-      'Never center-crop a wide studio shot without a blurred ambient canvas behind it.',
-    reasoning:
-      'Clear visual before-and-after explanation with actionable FFmpeg filter parameters.',
-    transcript_lines: [
-      {
-        start_offset: 0.0,
-        end_offset: 4.6,
-        text: 'Never center crop wide footage into raw black bars',
-      },
-      {
-        start_offset: 4.6,
-        end_offset: 9.4,
-        text: 'Scale background to 1080x1920 with boxblur 25:5',
-      },
-      {
-        start_offset: 9.4,
-        end_offset: 14.2,
-        text: 'Then track the speaker face with EMA smoothing',
-      },
-    ],
-  },
-];
-
-// FastAPI + FFmpeg worker (apps/api). When unset, the app falls back to the
-// metadata-only /api/analyze route and in-browser canvas export.
-const BACKEND_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || '').replace(/\/$/, '');
+// FastAPI + FFmpeg backend (apps/api); '' means the same origin. There is no offline mode.
+const BACKEND_URL = API_BASE;
 // The desktop app saves clips into a folder instead of browser downloads
 const IS_DESKTOP = process.env.NEXT_PUBLIC_CLIPPERX_DESKTOP === '1';
 
@@ -202,13 +86,56 @@ const OPENROUTER_MODELS: { id: string; label: string; free: boolean }[] = [
   { id: 'openai/gpt-5.6-luna', label: 'GPT-5.6 Luna', free: false },
 ];
 
-async function readErrorDetail(response: Response): Promise<string> {
-  try {
-    const data = await response.json();
-    return data.detail || data.error || `Request failed (${response.status})`;
-  } catch {
-    return `Request failed (${response.status})`;
-  }
+/** Web only: the access key a protected ClipperX server asks for (kept in this browser). */
+function AccessKeyField() {
+  const [value, setValue] = useState('');
+  const [saved, setSaved] = useState(false);
+  useEffect(() => setValue(getAccessKey()), []);
+  return (
+    <form
+      className="space-y-2 pb-5 border-b border-line"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setAccessKey(value);
+        setSaved(true);
+        window.setTimeout(() => setSaved(false), 2000);
+      }}
+    >
+      <label htmlFor="access-key" className="text-sm font-medium">Server access key</label>
+      <p className="text-xs text-ink-muted">
+        Only needed when the server owner set one. Stored in this browser only.
+      </p>
+      <div className="flex gap-2">
+        <input
+          id="access-key"
+          type="password"
+          autoComplete="off"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          className="flex-1 h-9 px-3 rounded-lg bg-canvas border border-line text-sm focus:outline-none focus:border-accent"
+        />
+        <button type="submit" className="h-9 px-3 rounded-lg border border-line text-sm font-medium cursor-pointer hover:bg-surface-2">
+          {saved ? 'Saved' : 'Save'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+type PipelineProgress = { step: number; fraction: number | null; label: string };
+
+export type ContentType =
+  | 'podcast' | 'interview' | 'tutorial' | 'product' | 'gaming' | 'reaction' | 'talking_head';
+
+/** Maps a backend job's real stage to the step list shown while it works. */
+function progressFromJob(job: JobStatus): PipelineProgress {
+  const step =
+    job.stage === 'rank' ? 2
+      : job.stage === 'build' || job.stage === 'done' ? 3
+        : 1;
+  const label =
+    job.message || (job.status === 'queued' ? 'Waiting for the server to start' : 'Working');
+  return { step, fraction: job.stage === 'transcribe' ? job.progress : null, label };
 }
 
 const YOUTUBE_LINK = /^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//;
@@ -304,56 +231,6 @@ async function appendExportLayout(form: FormData, layout: ExportLayout): Promise
   }
 }
 
-function formatBytes(n: number): string {
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)} GB`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB`;
-  return `${Math.round(n / 1e3)} KB`;
-}
-
-/**
- * Downloads a link on the backend (vidgrab: any site, parallel connections) and returns the
- * stored video_id. `onProgress` gets a 0-1 fraction (null while the size is unknown) and a label.
- */
-async function downloadFromLink(
-  url: string,
-  onProgress: (fraction: number | null, label: string) => void
-): Promise<string> {
-  const start = await fetch(`${BACKEND_URL}/api/downloads`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  if (!start.ok) throw new Error(await readErrorDetail(start));
-  const { id } = await start.json();
-
-  for (;;) {
-    await new Promise((resolve) => window.setTimeout(resolve, 1000));
-    const res = await fetch(`${BACKEND_URL}/api/downloads/${id}`);
-    if (!res.ok) throw new Error(await readErrorDetail(res));
-    const job = await res.json();
-    if (job.status === 'done') break;
-    if (job.status === 'error' || job.status === 'canceled') {
-      throw new Error(job.error || 'The download failed.');
-    }
-    if (job.phase === 'merging') {
-      onProgress(1, 'Merging video and audio...');
-    } else if (job.phase === 'downloading') {
-      const fraction = job.total ? Math.min(1, job.downloaded / job.total) : null;
-      const speed = job.speed ? ` · ${formatBytes(job.speed)}/s` : '';
-      const amount = job.total
-        ? `${Math.round((fraction ?? 0) * 100)}% of ${formatBytes(job.total)}`
-        : formatBytes(job.downloaded);
-      onProgress(fraction, `Downloading video: ${amount}${speed}`);
-    } else {
-      onProgress(null, 'Finding the video...');
-    }
-  }
-
-  const imported = await fetch(`${BACKEND_URL}/api/downloads/${id}/import`, { method: 'POST' });
-  if (!imported.ok) throw new Error(await readErrorDetail(imported));
-  return (await imported.json()).video_id;
-}
-
 type DesktopInfo = {
   output_dir: string;
   keys: { openrouter: boolean; gemini: boolean };
@@ -409,8 +286,7 @@ async function renderAndSaveClip(
     form.append('save', 'true');
     form.append('filename', clipFileName(clip));
   }
-  const response = await fetch(`${BACKEND_URL}/api/render`, { method: 'POST', body: form });
-  if (!response.ok) throw new Error(await readErrorDetail(response));
+  const response = await apiFetch('/api/render', { method: 'POST', body: form, timeoutMs: 30 * 60_000 });
   if (IS_DESKTOP) return (await response.json()).saved_to as string;
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
@@ -426,7 +302,7 @@ async function renderAndSaveClip(
 
 /** Desktop app: reveal a saved clip (or the clips folder) in File Explorer. */
 function showInFolder(path?: string | null): void {
-  fetch(`${BACKEND_URL}/api/desktop/show`, {
+  apiFetch('/api/desktop/show', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(path ? { path } : {}),
@@ -757,7 +633,7 @@ function MinimalVerticalClipCard({
   const handleDownloadClip = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (isDownloading) return;
-    if (!BACKEND_URL || !sourceVideoId) {
+    if (!sourceVideoId) {
       window.alert(NO_SOURCE_MESSAGE);
       return;
     }
@@ -1185,12 +1061,11 @@ function DesktopSettings({
   const post = async (path: string, body: object, done: string) => {
     setMessage(null);
     try {
-      const res = await fetch(`${BACKEND_URL}${path}`, {
+      const res = await apiFetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!res.ok) throw new Error(await readErrorDetail(res));
       onChange(await res.json());
       setMessage({ text: done });
     } catch (err: unknown) {
@@ -1310,11 +1185,10 @@ export default function ClipperStudio() {
   const [llmModel, setLlmModel] = useState<string>(OPENROUTER_MODELS[0].id);
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
-  // Processing Progress State (Step 2)
-  const [progressPct, setProgressPct] = useState<number>(0);
-  const [progressStageLabel, setProgressStageLabel] = useState<string>(
-    'Getting started'
-  );
+  // Processing progress (Step 2): only from real work, `fraction` null when unknown
+  const [progress, setProgress] = useState<PipelineProgress>({ step: 0, fraction: null, label: '' });
+  const pipelineAbort = useRef<AbortController | null>(null);
+  const [contentType, setContentType] = useState<ContentType>('podcast');
 
   // Advanced Settings (Hidden inside top-right gear icon)
   const [selectedModel, setSelectedModel] = useState<
@@ -1367,7 +1241,7 @@ export default function ClipperStudio() {
     if (!IS_DESKTOP) return;
     let timer = 0;
     const load = () =>
-      fetch(`${BACKEND_URL}/api/desktop/info`)
+      apiFetch('/api/desktop/info')
         .then((r) => r.json())
         .then((info: DesktopInfo) => {
           setDesktopInfo(info);
@@ -1384,7 +1258,7 @@ export default function ClipperStudio() {
     useState<CaptionPresetName>('Hormozi Pop');
 
   // Clips & Active Modal State (Step 3)
-  const [clips, setClips] = useState<ViralClipSegment[]>(INITIAL_DEMO_CLIPS);
+  const [clips, setClips] = useState<ViralClipSegment[]>([]);
   const [activeClipId, setActiveClipId] = useState<number>(1);
   const [activeModal, setActiveModal] = useState<ActiveModalType>(null);
   const [batchSelectedClipIds, setBatchSelectedClipIds] = useState<number[]>(
@@ -1402,191 +1276,110 @@ export default function ClipperStudio() {
   const activeClip =
     clips.find((c) => c.clip_id === activeClipId) || clips[0] || null;
 
-  // Trigger Step 1 -> Step 2 (Generating) -> Step 3 (Results Gallery)
+  // Import -> analyze (a backend job with real progress) -> results. Nothing here is
+  // simulated: if any step fails the real error is shown and results are never opened.
   const runGenerationPipeline = async (fileOverride?: File | null) => {
+    if (pipelineAbort.current) return; // already running: a second click does nothing
     const targetFile = fileOverride ?? videoFile;
-    setStep('processing');
-    setProgressPct(12);
-    setProgressStageLabel('Getting started');
-    setPipelineError(null);
-
     // One input box takes either: a dropped/chosen file wins, otherwise the pasted link
     const linkUrl = fileOverride ? '' : youtubeUrl.trim();
-    if (BACKEND_URL && (linkUrl || targetFile)) {
-      const fromTimestamps = Boolean(timestampsText.trim());
-      const useTranscript = analysisEngine === 'transcript' || fromTimestamps;
-      // Gameplay highlights run locally (sound + motion) with a free vision model ranking them
-      const gameplay = analysisEngine === 'gameplay' && !fromTimestamps;
-      setSourceVideoId(null);
-
-      // Links are downloaded on the backend first (0-30% of the bar), then analyzed by id
-      let downloadedId: string | null = null;
-      let geminiReadsLink = false;
-      if (linkUrl) {
-        setProgressPct(2);
-        setProgressStageLabel('Finding the video...');
-        try {
-          downloadedId = await downloadFromLink(linkUrl, (fraction, label) => {
-            setProgressStageLabel(label);
-            if (fraction !== null) setProgressPct(2 + Math.round(fraction * 28));
-          });
-        } catch (err: unknown) {
-          if (!useTranscript && !gameplay && YOUTUBE_LINK.test(linkUrl)) {
-            geminiReadsLink = true; // Gemini can still watch public YouTube links itself
-          } else {
-            setPipelineError(err instanceof Error ? err.message : String(err));
-            setProgressPct(0);
-            setStep('import');
-            return;
-          }
-        }
-        setProgressPct(30);
-      }
-
-      setProgressStageLabel(
-        gameplay
-          ? downloadedId
-            ? 'Measuring sound and motion...'
-            : 'Uploading video...'
-          : geminiReadsLink
-          ? 'Sending link to Gemini...'
-          : downloadedId
-            ? useTranscript
-              ? 'Transcribing audio with Whisper...'
-              : 'Uploading video to Gemini...'
-            : useTranscript
-              ? 'Uploading video...'
-              : 'Uploading video to Gemini...'
-      );
-      // Real analysis takes a while; creep toward 92% until the backend answers
-      const slowTimer = window.setInterval(() => {
-        setProgressPct((prev) => {
-          const next = Math.min(92, prev + 1);
-          if (next >= 25) {
-            setProgressStageLabel(
-              gameplay
-                ? next < 85
-                  ? 'Measuring sound and motion...'
-                  : 'Ranking the best moments...'
-                : useTranscript
-                ? fromTimestamps
-                  ? 'Transcribing your moments...'
-                  : next < 80
-                    ? 'Transcribing audio with Whisper...'
-                    : 'Picking the best moments...'
-                : 'Gemini is watching your video...'
-            );
-          }
-          return next;
-        });
-      }, 3000);
-      try {
-        const form = new FormData();
-        if (geminiReadsLink) {
-          form.append('url', linkUrl);
-        } else if (downloadedId) {
-          form.append('video_id', downloadedId);
-        } else if (targetFile) {
-          form.append('video', targetFile);
-        }
-        form.append('max_clips', String(maxClips));
-        if (fromTimestamps) {
-          form.append('timestamps', timestampsText);
-          form.append('vocabulary', exportLayout.terms);
-        } else if (useTranscript) {
-          form.append('llm_model', llmModel);
-          form.append('vocabulary', exportLayout.terms);
-          form.append('min_seconds', String(exportLayout.minSeconds));
-          form.append('max_seconds', String(exportLayout.maxSeconds));
-        } else if (gameplay) {
-          form.append('min_seconds', String(exportLayout.minSeconds));
-          form.append('max_seconds', String(exportLayout.maxSeconds));
-        } else {
-          form.append('selectedModel', selectedModel);
-        }
-        const endpoint = gameplay
-          ? 'analyze-gameplay'
-          : geminiReadsLink
-          ? 'analyze-url'
-          : fromTimestamps
-            ? 'clips-from-timestamps'
-            : useTranscript
-            ? 'analyze-transcript'
-            : 'analyze-video';
-        const response = await fetch(`${BACKEND_URL}/api/${endpoint}`, {
-          method: 'POST',
-          body: form,
-        });
-        if (!response.ok) throw new Error(await readErrorDetail(response));
-        const data = await response.json();
-        if (!Array.isArray(data.clips) || data.clips.length === 0) {
-          throw new Error('No clips were found in this video.');
-        }
-        setClips(
-          data.clips.map((c: ViralClipSegment) => ({
-            ...c,
-            transcript_lines: c.transcript_lines ?? [],
-          }))
-        );
-        setActiveClipId(data.clips[0].clip_id);
-        if (analysisEngine === 'gameplay' && !fromTimestamps) setBurnInCaptions(false); // no speech
-        setSourceVideoId(data.video_id ?? null);
-        setSourceDuration(Number(data.duration_seconds) || 0);
-        setPickedBy(typeof data.model === 'string' ? data.model : '');
-        setProgressPct(100);
-        setStep('results');
-      } catch (err: unknown) {
-        setPipelineError(err instanceof Error ? err.message : String(err));
-        setProgressPct(0);
-        setStep('import');
-      } finally {
-        window.clearInterval(slowTimer);
-      }
+    if (!linkUrl && !targetFile) {
+      setPipelineError('Add a video file or paste a link first.');
       return;
     }
+    const abort = new AbortController();
+    pipelineAbort.current = abort;
+    const fromTimestamps = Boolean(timestampsText.trim());
+    const engine = fromTimestamps ? 'timestamps' : analysisEngine;
 
-    const progressTimer = window.setInterval(() => {
-      setProgressPct((prev) => {
-        const next = Math.min(92, prev + 9);
-        if (next >= 55) {
-          setProgressStageLabel('Rendering 9:16 Shorts...');
-        }
-        return next;
-      });
-    }, 220);
+    // Nothing from the previous video may leak into this run
+    setClips([]);
+    setActiveClipId(0);
+    setSourceVideoId(null);
+    setSourceDuration(0);
+    setPickedBy('');
+    setBrollByClip({});
+    setBatchSelectedClipIds([]);
+    setActiveModal(null);
+    setPipelineError(null);
+    setProgress({ step: 0, fraction: null, label: linkUrl ? 'Finding the video' : 'Uploading the video' });
+    setStep('processing');
 
     try {
-      const response = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          videoTitle:
-            targetFile?.name ||
-            (youtubeUrl ? `YouTube: ${youtubeUrl}` : 'ClipperX Session'),
-          videoDurationSeconds: 1800,
-          youtubeUrl: youtubeUrl.trim(),
-          transcriptContext: '',
-          selectedModel,
-          frames: [],
-        }),
-      });
-
-      const data = await response.json();
-      if (response.ok && Array.isArray(data.clips) && data.clips.length > 0) {
-        setClips(data.clips);
-        setActiveClipId(data.clips[0].clip_id);
+      let videoId: string | null = null;
+      let geminiReadsLink = false;
+      if (linkUrl) {
+        try {
+          videoId = await downloadFromLink(
+            linkUrl,
+            (fraction, label) => setProgress({ step: 0, fraction, label }),
+            abort.signal
+          );
+        } catch (err: unknown) {
+          if (abort.signal.aborted || engine !== 'gemini' || !YOUTUBE_LINK.test(linkUrl)) throw err;
+          geminiReadsLink = true; // Gemini can still watch a public YouTube link itself
+        }
+      } else if (targetFile) {
+        const uploaded = await uploadVideo(
+          targetFile,
+          (fraction) => setProgress({ step: 0, fraction, label: 'Uploading the video' }),
+          abort.signal
+        );
+        videoId = uploaded.video_id;
       }
-    } catch {
-      // Fallback to curated demo clips if offline
+
+      type AnalysisResult = { clips: ViralClipSegment[]; video_id?: string | null; duration_seconds?: number; model?: string };
+      let data: AnalysisResult;
+      if (geminiReadsLink) {
+        setProgress({ step: 2, fraction: null, label: 'Gemini is watching the video' });
+        const form = new FormData();
+        form.append('url', linkUrl);
+        form.append('max_clips', String(maxClips));
+        form.append('selectedModel', selectedModel);
+        form.append('min_seconds', String(exportLayout.minSeconds));
+        form.append('max_seconds', String(exportLayout.maxSeconds));
+        const res = await apiFetch('/api/analyze-url', {
+          method: 'POST', body: form, signal: abort.signal, timeoutMs: 30 * 60_000,
+        });
+        data = await res.json();
+      } else {
+        const form = new FormData();
+        form.append('video_id', videoId as string);
+        form.append('engine', engine);
+        form.append('max_clips', String(maxClips));
+        form.append('min_seconds', String(exportLayout.minSeconds));
+        form.append('max_seconds', String(exportLayout.maxSeconds));
+        form.append('vocabulary', exportLayout.terms);
+        form.append('content_type', contentType);
+        if (fromTimestamps) form.append('timestamps', timestampsText);
+        if (engine === 'transcript') form.append('llm_model', llmModel);
+        if (engine === 'gemini') form.append('selectedModel', selectedModel);
+        data = await runAnalysisJob<AnalysisResult>(
+          form,
+          (job: JobStatus) => setProgress(progressFromJob(job)),
+          abort.signal
+        );
+      }
+      if (!Array.isArray(data.clips) || data.clips.length === 0) {
+        throw new Error('No usable clips were found in this video.');
+      }
+      setClips(data.clips.map((c) => ({ ...c, transcript_lines: c.transcript_lines ?? [] })));
+      setActiveClipId(data.clips[0].clip_id);
+      if (engine === 'gameplay') setBurnInCaptions(false); // no speech to caption
+      setSourceVideoId(data.video_id ?? null);
+      setSourceDuration(Number(data.duration_seconds) || 0);
+      setPickedBy(typeof data.model === 'string' ? data.model : '');
+      setStep('results');
+    } catch (err: unknown) {
+      const cancelled = abort.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
+      setPipelineError(cancelled ? null : err instanceof Error ? err.message : String(err));
+      setStep('import');
     } finally {
-      window.clearInterval(progressTimer);
-      setProgressPct(100);
-      setProgressStageLabel('Rendering 9:16 Shorts...');
-      window.setTimeout(() => {
-        setStep('results');
-      }, 320);
+      pipelineAbort.current = null;
     }
   };
+
+  const cancelPipeline = () => pipelineAbort.current?.abort();
 
   const handleSelectFile = (file: File) => {
     if (videoFileUrl) URL.revokeObjectURL(videoFileUrl);
@@ -1606,7 +1399,7 @@ export default function ClipperStudio() {
   };
 
   const handleDownloadSelected = async () => {
-    if (!BACKEND_URL || !sourceVideoId) {
+    if (!sourceVideoId) {
       window.alert(NO_SOURCE_MESSAGE);
       return;
     }
@@ -1635,8 +1428,8 @@ export default function ClipperStudio() {
   };
 
   const handleResetToStep1 = () => {
+    pipelineAbort.current?.abort();
     setStep('import');
-    setProgressPct(0);
     setActiveModal(null);
     setBatchSelectedClipIds([]);
   };
@@ -1699,15 +1492,15 @@ export default function ClipperStudio() {
   const isLinkRun = !videoFile || Boolean(youtubeUrl.trim());
   const processingSteps = [
     isLinkRun ? 'Download the video' : 'Upload the video',
-    'Transcribe the audio',
-    'Pick the best moments',
+    analysisEngine === 'gameplay'
+      ? 'Measure sound and motion'
+      : analysisEngine === 'gemini'
+        ? 'Send the video to Gemini'
+        : 'Transcribe the audio',
+    timestampsText.trim() ? 'Match your timestamps' : 'Pick the best moments',
+    'Snap clips to whole sentences',
   ];
-  const stageText = progressStageLabel.toLowerCase();
-  const currentProcessingStep = /pick|gemini|watching/.test(stageText)
-    ? 2
-    : /transcrib/.test(stageText)
-      ? 1
-      : 0;
+  const currentProcessingStep = progress.step;
 
   return (
     <div className="min-h-screen bg-canvas text-ink flex flex-col">
@@ -1952,20 +1745,36 @@ export default function ClipperStudio() {
                   );
                 })}
               </ol>
-              <div className="mt-6 h-1.5 rounded-full bg-surface-2 overflow-hidden">
-                <div
-                  className="h-full bg-accent transition-[width] duration-300 ease-out"
-                  style={{ width: `${progressPct}%` }}
-                />
+              {/* A measured fraction fills the bar; unknown progress shows a moving stripe, not a fake % */}
+              <div className="mt-6 h-1.5 rounded-full bg-surface-2 overflow-hidden relative">
+                {progress.fraction === null ? (
+                  <div className="absolute inset-y-0 w-1/3 bg-accent/70 rounded-full animate-[indeterminate_1.4s_ease-in-out_infinite]" />
+                ) : (
+                  <div
+                    className="h-full bg-accent transition-[width] duration-300 ease-out"
+                    style={{ width: `${Math.round(progress.fraction * 100)}%` }}
+                  />
+                )}
               </div>
               <p className="mt-3 text-sm text-ink-muted flex justify-between gap-4">
-                <span className="truncate">{progressStageLabel}</span>
-                <span className="tabular-nums shrink-0">{progressPct}%</span>
+                <span className="truncate">{progress.label}</span>
+                {progress.fraction !== null && (
+                  <span className="tabular-nums shrink-0">{Math.round(progress.fraction * 100)}%</span>
+                )}
               </p>
-              <p className="mt-6 text-xs text-ink-subtle">
-                Long videos take a while to transcribe. You can leave this open; the clips appear
-                here when they're ready.
-              </p>
+              <div className="mt-6 flex items-center justify-between gap-4">
+                <p className="text-xs text-ink-subtle">
+                  Long videos take a while to transcribe. You can leave this open; the clips appear
+                  here when they&apos;re ready.
+                </p>
+                <button
+                  type="button"
+                  onClick={cancelPipeline}
+                  className="h-8 px-3 rounded-lg text-sm font-medium text-ink-muted hover:text-ink hover:bg-surface-2 border border-line shrink-0 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </section>
         )}
@@ -2200,6 +2009,7 @@ export default function ClipperStudio() {
                 </button>
               </div>
               <div className="p-5 space-y-5">
+                {!IS_DESKTOP && <AccessKeyField />}
                 {IS_DESKTOP && desktopInfo && (
                   <DesktopSettings info={desktopInfo} onChange={setDesktopInfo} />
                 )}

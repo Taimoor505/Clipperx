@@ -83,3 +83,12 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Unknown-length work: a stripe that moves, so nothing pretends to know a percentage */
+@keyframes indeterminate {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-\[indeterminate_1\.4s_ease-in-out_infinite\] { animation: none; left: 33%; }
+}

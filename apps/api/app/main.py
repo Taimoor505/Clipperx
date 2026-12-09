@@ -4,6 +4,7 @@ ClipperX Backend Worker — FastAPI + Gemini Multimodal API + FFmpeg 9:16 Pipeli
 
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -26,20 +28,40 @@ from pydantic import BaseModel, Field
 from vidgrab import DownloadManager
 from vidgrab.server import build_router as build_download_router
 
-from app import edits, gameplay_highlights, reframe, transcript_pipeline
+from app import (candidates, config, edits, gameplay_highlights, jobs, reframe, security, storage,
+                 transcript_pipeline)
+
+config.setup_logging()
+log = logging.getLogger("clipperx.api")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    storage.ensure_dirs()
+    storage.start_janitor()
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if not shutil.which(tool)]
+    if missing:
+        log.error("missing tools=%s: rendering and analysis will fail until FFmpeg is installed", missing)
+    yield
+
 
 app = FastAPI(
-    title="ClipperX FastAPI + FFmpeg Worker",
-    version="2.0.0",
-    description="Multimodal viral clip detection and 9:16 vertical FFmpeg rendering worker.",
+    lifespan=lifespan,
+    title="ClipperX API",
+    version="2.1.0",
+    description="Finds standalone moments in long videos and renders them as vertical clips.",
 )
 
+# Added first = runs inside CORS, so 401/429 answers still carry CORS headers
+app.add_middleware(security.SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=config.CORS_ORIGINS,
+    # No cookies are used; credentials stay off so a "*" origin list can never leak them
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "X-API-Key", "X-ClipperX-Client", "Content-Type"],
+    expose_headers=["X-ClipperX-Layout", "X-ClipperX-QA"],
 )
 
 GEMINI_CLIP_DETECTION_PROMPT = """Analyze the attached long-form video track. Identify 3 to 10 high-engagement, standalone segments that meet the following criteria:
@@ -77,8 +99,8 @@ Return ONLY a raw JSON array matching this format:
 """
 
 # Uploaded source videos are kept here so /api/render can reuse them by id
-UPLOAD_DIR = Path(tempfile.gettempdir()) / "clipperx_uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = config.UPLOAD_DIR
+storage.ensure_dirs()
 VIDEO_ID_PATTERN = re.compile(r"^[0-9a-f]{32}\.(mp4|mov|webm|mkv)$")
 
 # Link imports: vidgrab downloads here, then /api/downloads/{id}/import moves the file
@@ -89,7 +111,7 @@ downloads = DownloadManager(
     connections=8,
     max_height=1080,
     media_only=True,
-    max_bytes=int(os.environ.get("MAX_DOWNLOAD_MB", "4096")) * 1024 * 1024,
+    max_bytes=config.MAX_DOWNLOAD_MB * 1024 * 1024,
 )
 
 
@@ -210,10 +232,9 @@ def generate_clips(
         raise HTTPException(status_code=502, detail=f"Gemini error ({model_name}): {exc.message}")
 
     try:
-        raw = json.loads(response.text or "[]")
-        clips = [ViralClipCandidate(**item).model_dump() for item in raw]
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini returned malformed clips: {exc}")
+        clips = candidates.parse_gemini_clips(response.text or "")
+    except candidates.MalformedResponse as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini ({model_name}) sent back no usable clips: {exc}")
 
     clips.sort(key=lambda c: c["virality_score"], reverse=True)
     for i, clip in enumerate(clips, start=1):
@@ -266,15 +287,11 @@ def pad_gameplay_clips(clips: List[dict], duration: Optional[float]) -> List[dic
 
 
 def store_upload(video: UploadFile) -> tuple:
-    """Saves an uploaded video under UPLOAD_DIR; returns (video_id, path)."""
-    suffix = Path(video.filename or "").suffix.lower().lstrip(".")
-    if suffix not in ("mp4", "mov", "webm", "mkv"):
-        suffix = "mp4"
-    video_id = f"{uuid.uuid4().hex}.{suffix}"
-    stored_path = UPLOAD_DIR / video_id
-    with stored_path.open("wb") as f:
-        shutil.copyfileobj(video.file, f)
-    return video_id, stored_path
+    """Saves an uploaded video under UPLOAD_DIR (size-limited, checked); returns (video_id, path)."""
+    try:
+        return storage.store_video(video.file, video.filename or "")
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
 
 
 def resolve_source(video: Optional[UploadFile], video_id: Optional[str]) -> tuple:
@@ -284,7 +301,11 @@ def resolve_source(video: Optional[UploadFile], video_id: Optional[str]) -> tupl
         return new_id, path, video.filename or "Uploaded video"
     if video_id:
         if not VIDEO_ID_PATTERN.match(video_id) or not (UPLOAD_DIR / video_id).exists():
-            raise HTTPException(status_code=404, detail="Unknown video_id; import the video again.")
+            raise HTTPException(
+                status_code=404,
+                detail="This video is no longer on the server (files are removed after a while). Add it again.",
+            )
+        storage.touch(UPLOAD_DIR / video_id)
         return video_id, UPLOAD_DIR / video_id, video_id
     raise HTTPException(status_code=400, detail="Provide either `video` or `video_id`.")
 
@@ -295,20 +316,45 @@ def resolve_model(requested: Optional[str]) -> str:
 
 
 def run_ffmpeg(cmd: List[str], cwd: Optional[Path] = None) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+    """Runs FFmpeg; failures become a 500 with the useful tail of FFmpeg's own message."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, errors="replace")
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="FFmpeg isn't installed on the server (or not on PATH).")
     if proc.returncode != 0:
+        lines = [l for l in proc.stderr.strip().splitlines() if l.strip()]
+        # The last lines say what went wrong; the banner and stream dump before them don't
+        log.warning("ffmpeg failed code=%s tail=%s", proc.returncode, " | ".join(lines[-3:])[:500])
         raise HTTPException(
             status_code=500,
-            detail=f"FFmpeg failed: {proc.stderr.strip()[-1500:]}",
+            detail="FFmpeg failed: " + "\n".join(lines[-8:])[-1500:],
         )
 
 
+def probe_rotation(stream: dict) -> int:
+    """Display rotation in degrees (0, 90, 180, 270) from a display matrix or a rotate tag."""
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                return int(round(float(side["rotation"]))) % 360
+            except (TypeError, ValueError):
+                pass
+    try:
+        return int((stream.get("tags") or {}).get("rotate", 0)) % 360
+    except (TypeError, ValueError):
+        return 0
+
+
 def probe_video_stream(path: Path) -> tuple:
-    """Returns (width, height, fps_expr) of the first video stream."""
+    """
+    Returns (width, height, fps_expr) of the first video stream as it is DISPLAYED: phone
+    footage stored 1920x1080 with a 90/270 degree rotation tag is reported as 1080x1920.
+    FFmpeg rotates frames on decode, so every crop/fit calculation must use these sizes.
+    """
     proc = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,r_frame_rate",
+            "-show_entries", "stream=width,height,r_frame_rate:stream_side_data=rotation:stream_tags=rotate",
             "-of", "json",
             str(path),
         ],
@@ -318,9 +364,12 @@ def probe_video_stream(path: Path) -> tuple:
     try:
         stream = json.loads(proc.stdout)["streams"][0]
         fps = stream.get("r_frame_rate") or "30"
-        return int(stream["width"]), int(stream["height"]), fps
-    except (ValueError, KeyError, IndexError):
+        width, height = int(stream["width"]), int(stream["height"])
+    except (ValueError, KeyError, IndexError, TypeError):
         return 1920, 1080, "30"
+    if probe_rotation(stream) in (90, 270):
+        width, height = height, width
+    return width, height, fps
 
 
 def probe_duration_seconds(path: Path) -> float:
@@ -359,26 +408,6 @@ class TranscriptLineModel(BaseModel):
     end_offset: float
     text: str
     words: Optional[List[WordTimingModel]] = None
-
-
-class ViralClipCandidate(BaseModel):
-    clip_id: int
-    title: str
-    start_time: str
-    end_time: str
-    duration_seconds: float
-    virality_score: int = Field(ge=0, le=100)
-    hook_transcript: str
-    reasoning: str
-    transcript_lines: Optional[List[TranscriptLineModel]] = None
-
-
-class AnalyzeRequest(BaseModel):
-    videoTitle: Optional[str] = "Long-Form Studio Session"
-    videoDurationSeconds: Optional[float] = 1800.0
-    youtubeUrl: Optional[str] = ""
-    transcriptContext: Optional[str] = ""
-    selectedModel: Optional[str] = "gemini-flash-latest"
 
 
 NUMBER_PATTERN = re.compile(r"[\d$%€£]")
@@ -603,11 +632,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 )
             continue
         tokens = []
-        for w in words:
+        # Karaoke: each word's highlight starts at its spoken time. Durations come from
+        # cumulative centiseconds since the line start, so gaps between words are included
+        # and rounding never drifts; a leading gap becomes an empty syllable.
+        marks = [round((w["start_time"] - start) * 100) for w in words]
+        marks.append(max(marks[-1] + 1, round((words[-1]["end_time"] - start) * 100)))
+        for i, w in enumerate(words):
             word = colored(w["word"], key_c, primary) if _is_keyword(w["word"], terms) else show(w["word"])
             if style.animation == "karaoke":
-                dur_cs = max(5, int(round((w["end_time"] - w["start_time"]) * 100)))
-                word = f"{{\\k{dur_cs}}}{word}"
+                lead = f"{{\\k{marks[0]}}}" if i == 0 and marks[0] > 0 else ""
+                word = f"{lead}{{\\k{max(1, marks[i + 1] - marks[i])}}}{word}"
             tokens.append(word)
         events.append(
             f"Dialogue: 0,{fmt_ass_time(start)},{fmt_ass_time(end)},Default,,0,0,0,,{' '.join(tokens)}"
@@ -628,14 +662,6 @@ async def health_check():
         "openrouterKeyConfigured": bool(os.environ.get("OPENROUTER_API_KEY")),
         "whisperModel": transcript_pipeline.WHISPER_MODEL,
         "defaultOpenrouterModel": transcript_pipeline.DEFAULT_OPENROUTER_MODEL,
-    }
-
-
-@app.get("/api/analyze")
-async def analyze_status():
-    return {
-        "apiKeyConfigured": bool(os.environ.get("GEMINI_API_KEY")),
-        "service": "clipperx-fastapi-worker",
     }
 
 
@@ -683,6 +709,7 @@ def analyze_uploaded_video(
             mimetypes.guess_type(stored_path.name)[0] or "video/mp4"
         )
 
+    jobs.report("upload", None, "Sending the video to Gemini")
     try:
         gemini_file = client.files.upload(file=str(upload_path), config={"mime_type": mime_type})
     except genai_errors.APIError as exc:
@@ -692,6 +719,7 @@ def analyze_uploaded_video(
         while gemini_file.state and gemini_file.state.name == "PROCESSING":
             if time.time() > deadline:
                 raise HTTPException(status_code=504, detail="Gemini file processing timed out.")
+            jobs.report("upload", None, "Gemini is processing the video")
             time.sleep(3)
             try:
                 gemini_file = client.files.get(name=gemini_file.name)
@@ -700,6 +728,7 @@ def analyze_uploaded_video(
         if gemini_file.state and gemini_file.state.name == "FAILED":
             raise HTTPException(status_code=502, detail="Gemini could not process this video.")
 
+        jobs.report("rank", None, "Gemini is watching the video and choosing moments")
         prompt = build_clip_prompt(
             max_clips=max_clips,
             word_timing=max_clips <= WORD_TIMING_CLIP_LIMIT,
@@ -774,6 +803,7 @@ def analyze_with_transcript(
     vocabulary: str = Form(""),  # names/terms, comma separated: guests, brands, shows
     min_seconds: float = Form(15),  # the campaign's clip length rules
     max_seconds: float = Form(90),
+    content_type: str = Form("podcast"),
 ):
     """
     Transcribes the upload locally with Whisper, then lets an OpenRouter text model pick
@@ -801,11 +831,13 @@ def analyze_with_transcript(
         transcribe_seconds = time.time() - started
         if not segments:
             raise HTTPException(status_code=422, detail="No speech was found in this video.")
+        jobs.report("rank", None, "Choosing the strongest moments")
         started = time.time()
         candidates, llm_model = transcript_pipeline.pick_clips(
             segments, max_clips, llm_model, min_seconds, max_seconds
         )
         select_seconds = time.time() - started
+        jobs.report("build", None, "Snapping clips to whole sentences")
         clips = transcript_pipeline.build_clips(
             candidates, segments, duration, min_seconds, max_seconds
         )
@@ -877,6 +909,90 @@ def clips_from_timestamps(
     }
 
 
+# --- Uploads and background analysis jobs -------------------------------------------------
+
+@app.post("/api/uploads")
+def upload_video(video: UploadFile = File(...)):
+    """Stores a source video (size-limited and checked) so jobs and renders can use its id."""
+    video_id, path, name = resolve_source(video, None)
+    return {"video_id": video_id, "name": name, "duration_seconds": probe_duration_seconds(path)}
+
+
+ANALYSIS_ENGINES = ("transcript", "timestamps", "gameplay", "gemini")
+
+
+def _job_error(exc: Exception) -> tuple:
+    if isinstance(exc, HTTPException):
+        return exc.status_code, str(exc.detail)
+    if isinstance(exc, transcript_pipeline.PipelineError):
+        return 502, str(exc)
+    if isinstance(exc, gameplay_highlights.GameplayError):
+        return 422, str(exc)
+    log.exception("unexpected job error", exc_info=exc)
+    return 500, f"Something went wrong on the server: {type(exc).__name__}: {exc}"[:400]
+
+
+@app.post("/api/jobs/analyze")
+def start_analysis_job(
+    request: Request,
+    video_id: str = Form(...),
+    engine: str = Form("transcript"),  # transcript | timestamps | gameplay | gemini
+    max_clips: int = Form(10),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
+    llm_model: str = Form(""),
+    vocabulary: str = Form(""),
+    timestamps: str = Form(""),
+    selectedModel: str = Form("gemini-flash-latest"),
+    content_type: str = Form("podcast"),
+):
+    """
+    Starts clip analysis of an uploaded/imported video in the background and returns its job
+    id at once. Poll GET /api/jobs/{job_id}; the finished job's `result` is the same object the
+    matching /api/analyze-* endpoint returns.
+    """
+    if engine not in ANALYSIS_ENGINES:
+        raise HTTPException(status_code=400, detail=f"engine must be one of {', '.join(ANALYSIS_ENGINES)}.")
+    resolve_source(None, video_id)  # fail fast on an unknown/expired id
+    llm_model = llm_model or transcript_pipeline.DEFAULT_OPENROUTER_MODEL
+
+    def work():
+        if engine == "timestamps":
+            return clips_from_timestamps(video=None, video_id=video_id, timestamps=timestamps, vocabulary=vocabulary)
+        if engine == "gameplay":
+            return analyze_gameplay(video=None, video_id=video_id, max_clips=max_clips,
+                                    min_seconds=min_seconds, max_seconds=max_seconds)
+        if engine == "gemini":
+            return analyze_uploaded_video(video=None, video_id=video_id, selectedModel=selectedModel,
+                                          max_clips=max_clips, content_type=content_type,
+                                          min_seconds=min_seconds, max_seconds=max_seconds)
+        return analyze_with_transcript(video=None, video_id=video_id, llm_model=llm_model,
+                                       max_clips=max_clips, vocabulary=vocabulary,
+                                       min_seconds=min_seconds, max_seconds=max_seconds,
+                                       content_type=content_type)
+
+    dedupe = json.dumps([video_id, engine, max_clips, min_seconds, max_seconds, llm_model, vocabulary,
+                         timestamps, selectedModel, content_type])
+    job = jobs.manager.submit("analyze", owner_of(request), dedupe, work, _job_error)
+    return job.public()
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, request: Request):
+    job = jobs.manager.get(job_id, owner_of(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job (finished jobs are kept for an hour).")
+    return job.public()
+
+
+@app.delete("/api/jobs/{job_id}")
+def cancel_job(job_id: str, request: Request):
+    job = jobs.manager.cancel(job_id, owner_of(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job.")
+    return job.public()
+
+
 @app.post("/api/downloads/{job_id}/import")
 def import_download(job_id: str):
     """Turns a finished link download into a stored video usable by analyze/render endpoints."""
@@ -946,39 +1062,6 @@ def analyze_youtube_url(
     if content_type == "gameplay":
         clips = pad_gameplay_clips(clips, None)
     return {"clips": clips, "model": model_name, "video_id": None}
-
-
-@app.post("/api/analyze")
-async def analyze_video(payload: AnalyzeRequest):
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="GEMINI_API_KEY environment variable is not configured.",
-        )
-
-    client = genai.Client(api_key=api_key)
-    model_name = resolve_model(payload.selectedModel)
-
-    prompt = (
-        f"{GEMINI_CLIP_DETECTION_PROMPT}\n\n"
-        f"Video Title: {payload.videoTitle}\n"
-        f"Total Duration Seconds: {payload.videoDurationSeconds}\n"
-        f"Source Context: {payload.transcriptContext or payload.youtubeUrl or 'Studio podcast analysis'}\n"
-    )
-
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.2,
-        ),
-    )
-
-    raw_text = response.text or "[]"
-    clips = json.loads(raw_text)
-    return JSONResponse(content={"clips": clips, "model": model_name})
 
 
 # Output canvases per aspect ratio
@@ -1082,9 +1165,26 @@ def fps_value(fps_expr: str) -> float:
 
 # --- Saved campaign files (music, intros, outros) and campaign presets --------------------
 
-_data_home = Path(os.environ.get("HF_HOME") or tempfile.gettempdir())
-ASSET_DIR = Path(os.environ.get("CLIPPERX_ASSETS_DIR") or _data_home / "clipperx_assets")
-PRESETS_FILE = Path(os.environ.get("CLIPPERX_PRESETS_FILE") or _data_home / "clipperx_presets.json")
+ASSET_DIR = config.ASSET_DIR
+CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def owner_of(request: Request) -> str:
+    """
+    Whose presets/jobs these are: the browser's random client id (X-ClipperX-Client, kept in
+    its local storage) or, without one, the caller's key/IP. The desktop app has one user.
+    """
+    client = request.headers.get("x-clipperx-client", "")
+    if CLIENT_ID_PATTERN.match(client):
+        return "client:" + client
+    return security.client_identity(request)
+
+
+def presets_path(request: Request) -> Path:
+    if config.PRESETS_FILE:  # desktop: one user, one file
+        return Path(config.PRESETS_FILE)
+    digest = hashlib.sha256(owner_of(request).encode()).hexdigest()[:32]
+    return config.PRESETS_DIR / f"{digest}.json"
 AUDIO_TYPES = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac")
 ASSET_ID_PATTERN = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{2,5}$")
 MAX_ASSET_BYTES = 500 * 1024 * 1024
@@ -1124,6 +1224,7 @@ def asset_path(asset_id: str, kinds: tuple, label: str) -> Optional[Path]:
     path = ASSET_DIR / asset_id
     if not ASSET_ID_PATTERN.match(asset_id) or not path.exists():
         raise HTTPException(status_code=404, detail=f"The {label} file is missing; add it again.")
+    storage.touch(path)
     if path.suffix not in kinds:
         raise HTTPException(status_code=400, detail=f"The {label} must be a {'video' if kinds == BROLL_VIDEO_TYPES else 'audio'} file.")
     return path
@@ -1138,9 +1239,9 @@ def get_asset(asset_id: str):
 
 
 @app.get("/api/presets")
-def list_presets():
+def list_presets(request: Request):
     try:
-        return json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        return json.loads(presets_path(request).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"presets": []}
 
@@ -1156,10 +1257,11 @@ async def save_presets(request: Request):
         assert isinstance(data.get("presets"), list)
     except (ValueError, AssertionError, AttributeError):
         raise HTTPException(status_code=400, detail='Send {"presets": [...]}.')
-    PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PRESETS_FILE.with_suffix(".tmp")
+    target = presets_path(request)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(PRESETS_FILE)
+    tmp.replace(target)
     return {"saved": len(data["presets"])}
 
 
@@ -1312,8 +1414,11 @@ def render_vertical_short(
         input_path = UPLOAD_DIR / video_id
     elif video is not None:
         input_path = workdir / "input.mp4"
-        with input_path.open("wb") as f:
-            shutil.copyfileobj(video.file, f)
+        try:
+            storage.copy_limited(video.file, input_path, config.MAX_UPLOAD_MB * 1024 * 1024, "This video")
+        except storage.StorageError as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(status_code=exc.status, detail=str(exc))
     else:
         raise HTTPException(status_code=400, detail="Provide either `video` or `video_id`.")
 
