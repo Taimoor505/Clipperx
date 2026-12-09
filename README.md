@@ -15,13 +15,19 @@ edits; it does not predict views, and it does not post anything for you.
 | Import a file or a link (any site yt-dlp supports, via the `vidgrab` submodule) | Works |
 | Transcription with word timings (faster-whisper, local, CPU) | Works |
 | Clip picking from the transcript (any OpenRouter model; free models by default) | Works |
-| Clips snapped to whole sentences, overlaps removed | Works, tested |
+| Long videos analysed in overlapping 12-minute windows, clips spread over the whole video | Works, tested with a recorded model |
+| Clips chosen by sentence id, start on their hook sentence, 18-45 s by default | Works, tested |
+| Rubric score per clip (8 criteria, weights in code), confidence, "check this" flags | Works; scores are heuristics |
+| Title, on-screen hook line, description and 3-5 hashtags per clip | Works (written by the model) |
+| Content types (podcast, interview, tutorial, product, gaming, reaction, talking head) | Works (changes the prompt) |
 | Clip picking by Gemini watching the video | Works, needs `GEMINI_API_KEY`; less tested |
 | Gameplay highlights from sound and motion (no speech) | Works, experimental |
 | Clips at your own timestamps (from a campaign brief) | Works |
 | Speaker-following 9:16 crop (face detection + mouth motion) | Works for 1-2 people; heuristic |
-| Captions (karaoke, pop, plain), hook line, title, watermark, end card | Works, karaoke timing tested |
+| Captions (karaoke, pop, plain), 2-4 words a line, hook line, title, watermark, end card | Works, karaoke timing tested |
+| Audio at -14 LUFS / -1.5 dBTP with fades; constant frame rate output | Works, tested |
 | Trim, cut silences, speed, colour looks, B-roll you upload, music with ducking, bleeps, intro/outro | Works |
+| Automatic check of every render (size, rotation, length, black frames, audio, loudness) | Works, tested |
 | Desktop app for Windows (everything local except the clip-picking model) | Works |
 | Posting to TikTok / Instagram / YouTube | Not built. Download the MP4 and copy the post caption |
 | Stock B-roll fetching | Not built. The model suggests B-roll ideas; you upload the footage |
@@ -56,8 +62,11 @@ flowchart LR
   for development, `next build` (standalone) for the web, and a static export for the desktop app.
 - `apps/api/app/`: the backend.
   - `main.py`: HTTP routes and rendering
-  - `transcript_pipeline.py`: Whisper, prompts, sentence snapping
+  - `transcript_pipeline.py`: Whisper, windows, model calls and fallback, sentence snapping
+  - `editorial.py`: sentences, prompt, rubric scoring, review flags, spreading clips
+    (editorial decisions only; no FFmpeg)
   - `candidates.py`: safe parsing of model answers
+  - `render_qa.py`: checks on each finished render
   - `reframe.py`: speaker framing
   - `edits.py`: time edits
   - `jobs.py`: background jobs
@@ -131,10 +140,15 @@ The backend reads environment variables (or `apps/api/.env`). Every variable has
 | Variable | Default | What it does |
 |---|---|---|
 | `OPENROUTER_API_KEY` | none | Needed for the transcript engine (the default) |
-| `OPENROUTER_MODEL` | `auto:free` | Default clip-picking model; `auto:free` walks `FREE_MODEL_CHAIN` |
-| `FREE_MODEL_CHAIN` | Nemotron models | Free models to try in order |
+| `OPENROUTER_MODEL` | first of `FREE_MODEL_CHAIN` | Default clip-picking model (the user's choice in the app wins); `auto:free` walks the chain |
+| `FREE_MODEL_CHAIN` | Nemotron models | Free models to fall back to, in order |
+| `CLIPPERX_MODEL_FALLBACK` | `1` | `0` = fail instead of falling back to a free model |
+| `CLIPPERX_MIN_SECONDS` / `CLIPPERX_MAX_SECONDS` | `18` / `45` | Default clip length for every engine |
+| `CLIPPERX_SCORE_WEIGHTS` | 20/15/15/15/15/10/10/10 | Rubric weights, e.g. `hook=30,emotion=10`; criteria left out weigh 0 |
+| `CLIPPERX_WINDOW_SECONDS` / `CLIPPERX_WINDOW_OVERLAP` | `720` / `120` | Transcript window size and overlap for long videos |
+| `CLIP_PICK_TIMEOUT` | `180` | Seconds to wait for one model answer |
 | `GEMINI_API_KEY` | none | Needed only for the Gemini engine |
-| `GEMINI_MODEL` | none | Forces one Gemini model for every request |
+| `GEMINI_MODEL` | none | Default Gemini model when the user doesn't choose one |
 | `WHISPER_MODEL` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
 | `CLIPPERX_DATA_DIR` | `~/.clipperx` | Uploads, assets, presets, transcripts (Docker: `/data`) |
 | `MAX_UPLOAD_MB` / `MAX_DOWNLOAD_MB` | `4096` | Largest upload / link download |
@@ -159,8 +173,16 @@ stays in their browser.
   Cloud Run with min instances, or the desktop app. Serverless functions with short
   timeouts will cut jobs off. Jobs, rate limits and the cleanup schedule live in memory:
   run one API process, and expect a restart to drop running jobs.
-- **Scores are heuristics.** The model's scores rank clips against each other in one video.
-  They are not validated predictions of views or virality.
+- **Scores are heuristics.** The model rates each clip 0-10 on eight criteria (hook,
+  emotion, curiosity, standalone context, payoff, shareability, visual potential, ending);
+  ClipperX weights them into a 0-100 score in code. That ranks clips within one video. It
+  is not a validated prediction of views, and the offline eval only checks that the
+  pipeline keeps a recorded answer intact, not that a model chooses well.
+- **Zooms** happen only on highlighted words (numbers, names, your vocabulary). With none,
+  there are no zooms. The in-app preview shows no zooms and a centred crop; the render
+  follows the speaker.
+- **Single-pass loudness.** Audio is normalised in one pass: within about 1 LU of -14 LUFS
+  on tested clips, not exact.
 - **Framing is heuristic.** It uses face detection plus mouth motion. Laughing, off-camera
   speakers and overlapping speech confuse it. Use "Fit" framing, or check the crop, for
   anything that matters.
@@ -187,6 +209,11 @@ direct posting. ClipperX is smaller and different:
 
 - Backend: `python -m pytest tests -q` in `apps/api`. Covers caption timing, sentence
   snapping, malformed model answers, rotation, uploads, cleanup, auth and rate limits,
-  jobs, and real FFmpeg renders of generated clips.
+  jobs, windows and rubric scoring, a 60-minute transcript with a fake model, loudness,
+  frame rate and sync, eased pans, caption line length, render QA, and real FFmpeg renders
+  of generated clips.
+- Clip-picking eval: `python -m eval.run_eval --offline` in `apps/api` replays recorded
+  model answers for two labelled transcripts and reports recall, precision, sentence-start
+  and length scores. Without `--offline` it calls the live model (needs `OPENROUTER_API_KEY`).
 - Frontend: `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`.
 - CI runs all of these, plus the Docker build ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
