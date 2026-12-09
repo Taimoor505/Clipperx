@@ -154,6 +154,15 @@ def _build_app():
             os.startfile(str(target))  # noqa: S606 - opens the user's own clips folder
         return {"ok": True}
 
+    @app.middleware("http")
+    async def revalidate_pages(request, call_next):
+        # The window keeps its browser cache between launches; without this a rebuilt app
+        # can keep showing the old page. Hashed /_next/static files stay cacheable.
+        response = await call_next(request)
+        if not request.url.path.startswith(("/api/", "/_next/static/")):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     # The static frontend answers everything that isn't an API route
     app.mount("/", StaticFiles(directory=str(_bundled("web")), html=True), name="web")
     return app

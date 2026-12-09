@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from vidgrab import DownloadManager
 from vidgrab.server import build_router as build_download_router
 
-from app import edits, reframe, transcript_pipeline
+from app import edits, gameplay_highlights, reframe, transcript_pipeline
 
 app = FastAPI(
     title="ClipperX FastAPI + FFmpeg Worker",
@@ -102,9 +102,59 @@ MAX_CLIPS_LIMIT = 40
 WORD_TIMING_CLIP_LIMIT = 12
 
 
+GAMEPLAY_CLIP_DETECTION_PROMPT = """You are watching a raw video game recording with no commentary and no cutscenes. Find the best standalone moments to post as short vertical clips. Judge them by what happens on screen and by the game audio (gunfire, crashes, sirens, explosions, music swells).
+
+Good moments: police chases and escapes, crashes and wrecks, shootouts, stunts and big jumps, explosions, near misses and close calls, wanted-level escalation, funny physics, glitches or fails, and anything surprising or satisfying to watch.
+Skip: menus, loading screens, map screens, pause screens, and quiet driving or walking where nothing happens.
+
+Rules:
+1. Duration: between {min_seconds:g} and {max_seconds:g} seconds per clip.
+2. Hook: start 1 to 3 seconds before the action begins, so the payoff lands in the first few seconds of the clip.
+3. Ending: end shortly after the payoff settles (the crash stops, the chase is lost, the fight is over), not in the middle of the action.
+4. Identify up to {max_clips} clips. Clips must not overlap. Fewer, stronger clips beat filler.
+5. virality_score: how likely a viewer is to watch to the end and share it.
+
+Return ONLY a raw JSON array in this format:
+[
+  {{
+    "clip_id": 1,
+    "title": "Short punchy title, max 8 words",
+    "start_time": "00:04:12.500",
+    "end_time": "00:04:41.000",
+    "duration_seconds": 28.5,
+    "virality_score": 88,
+    "hook_transcript": "",
+    "reasoning": "What happens in the clip, in one or two sentences"
+  }}
+]
+Leave "hook_transcript" as an empty string and do not include "transcript_lines": there is no speech to caption.
+"""
+
+# Gemini sees ~1 frame per second, so its gameplay timestamps are only that precise
+GAMEPLAY_PAD_SECONDS = 1.0
+
+
 def build_clip_prompt(
-    max_clips: int, word_timing: bool, title: str, duration: Optional[float]
+    max_clips: int,
+    word_timing: bool,
+    title: str,
+    duration: Optional[float],
+    content_type: str = "talking",
+    min_seconds: float = 15,
+    max_seconds: float = 60,
 ) -> str:
+    if content_type == "gameplay":
+        prompt = GAMEPLAY_CLIP_DETECTION_PROMPT.format(
+            min_seconds=min_seconds, max_seconds=max_seconds, max_clips=max_clips
+        )
+        prompt += f"\n\nVideo Title: {title}\n"
+        if duration:
+            prompt += (
+                f"Total Duration: {duration:.1f} seconds "
+                f"(all timestamps must fall between 00:00:00.000 and {seconds_to_timestamp(duration)}).\n"
+            )
+        return prompt + "Spread clips across the whole video. Order them from highest to lowest virality_score."
+
     prompt = GEMINI_CLIP_DETECTION_PROMPT.replace(
         "Identify 3 to 10 high-engagement",
         f"Identify as many qualifying high-engagement (up to {max_clips})"
@@ -130,7 +180,12 @@ def build_clip_prompt(
     return prompt
 
 
-def generate_clips(client: genai.Client, model_name: str, contents: list) -> List[dict]:
+def generate_clips(
+    client: genai.Client,
+    model_name: str,
+    contents: list,
+    media_resolution: Optional[types.MediaResolution] = None,
+) -> List[dict]:
     # Overload (500/503) is usually transient; back off and retry. 429 is not retried:
     # on the free tier it is often a daily quota that only resets hours later.
     try:
@@ -143,6 +198,7 @@ def generate_clips(client: genai.Client, model_name: str, contents: list) -> Lis
                         response_mime_type="application/json",
                         temperature=0.2,
                         max_output_tokens=65536,
+                        media_resolution=media_resolution,
                     ),
                 )
                 break
@@ -162,6 +218,50 @@ def generate_clips(client: genai.Client, model_name: str, contents: list) -> Lis
     clips.sort(key=lambda c: c["virality_score"], reverse=True)
     for i, clip in enumerate(clips, start=1):
         clip["clip_id"] = i  # Gemini sometimes repeats ids across many clips
+    return clips
+
+
+# The Gemini Files API rejects files over 2 GB; leave headroom
+GEMINI_MAX_UPLOAD_BYTES = 1_900 * 1024 * 1024
+# At default resolution an hour of video is ~1M tokens (the whole context window);
+# low resolution cuts that to roughly a third
+GEMINI_LOW_RES_AFTER_SECONDS = 20 * 60
+
+
+def make_gemini_proxy(source: Path) -> Path:
+    """
+    Small analysis-only copy for Gemini: 360p at 1 fps (Gemini samples 1 fps anyway) with
+    mono audio. Timing is unchanged, so clip timestamps still match the original file.
+    Only keyframes are decoded, which makes this fast even for hour-long 4K sources.
+    """
+    proxy = source.with_name(f"{source.stem}.gemini.mp4")
+    if proxy.exists() and proxy.stat().st_size > 0:
+        return proxy
+    run_ffmpeg([
+        "ffmpeg", "-y", "-skip_frame", "nokey", "-i", str(source),
+        "-vf", "fps=1,scale=-2:360",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+        "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+        "-movflags", "+faststart", str(proxy),
+    ])
+    return proxy
+
+
+def pad_gameplay_clips(clips: List[dict], duration: Optional[float]) -> List[dict]:
+    """Widens each clip by GAMEPLAY_PAD_SECONDS on both sides, inside the video."""
+    for clip in clips:
+        start = edits.parse_seconds(clip["start_time"])
+        end = edits.parse_seconds(clip["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        start = max(0.0, start - GAMEPLAY_PAD_SECONDS)
+        end = end + GAMEPLAY_PAD_SECONDS
+        if duration:
+            end = min(duration, end)
+        clip["start_time"] = seconds_to_timestamp(start)
+        clip["end_time"] = seconds_to_timestamp(end)
+        clip["duration_seconds"] = round(end - start, 3)
+        clip["transcript_lines"] = []
     return clips
 
 
@@ -545,11 +645,15 @@ def analyze_uploaded_video(
     video_id: Optional[str] = Form(None),
     selectedModel: str = Form("gemini-flash-latest"),
     max_clips: int = Form(10),
+    content_type: str = Form("talking"),  # "gameplay": no speech, pick on-screen events
+    min_seconds: float = Form(15),
+    max_seconds: float = Form(60),
 ):
     """
     Uploads the real video to the Gemini Files API, detects viral clips with word-level
     timing, and keeps a local copy so /api/render can cut it by `video_id`.
     """
+    gameplay = content_type == "gameplay"
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -563,17 +667,36 @@ def analyze_uploaded_video(
     model_name = resolve_model(selectedModel)
     max_clips = max(1, min(MAX_CLIPS_LIMIT, max_clips))
 
-    mime_type = (video.content_type if video else None) or (
-        mimetypes.guess_type(stored_path.name)[0] or "video/mp4"
-    )
-    gemini_file = client.files.upload(file=str(stored_path), config={"mime_type": mime_type})
+    long_video = bool(duration and duration > GEMINI_LOW_RES_AFTER_SECONDS)
+    upload_path = stored_path
+    if long_video or stored_path.stat().st_size > GEMINI_MAX_UPLOAD_BYTES:
+        upload_path = make_gemini_proxy(stored_path)
+        if upload_path.stat().st_size > GEMINI_MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="This video is too large for Gemini even after compressing. "
+                "Use the Transcript engine instead.",
+            )
+        mime_type = "video/mp4"
+    else:
+        mime_type = (video.content_type if video else None) or (
+            mimetypes.guess_type(stored_path.name)[0] or "video/mp4"
+        )
+
     try:
-        deadline = time.time() + 600
+        gemini_file = client.files.upload(file=str(upload_path), config={"mime_type": mime_type})
+    except genai_errors.APIError as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini upload failed: {exc.message}")
+    try:
+        deadline = time.time() + 900
         while gemini_file.state and gemini_file.state.name == "PROCESSING":
             if time.time() > deadline:
                 raise HTTPException(status_code=504, detail="Gemini file processing timed out.")
             time.sleep(3)
-            gemini_file = client.files.get(name=gemini_file.name)
+            try:
+                gemini_file = client.files.get(name=gemini_file.name)
+            except genai_errors.APIError as exc:
+                raise HTTPException(status_code=502, detail=f"Gemini error: {exc.message}")
         if gemini_file.state and gemini_file.state.name == "FAILED":
             raise HTTPException(status_code=502, detail="Gemini could not process this video.")
 
@@ -582,19 +705,63 @@ def analyze_uploaded_video(
             word_timing=max_clips <= WORD_TIMING_CLIP_LIMIT,
             title=source_name,
             duration=duration,
+            content_type=content_type,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
         )
-        clips = generate_clips(client, model_name, [gemini_file, prompt])
+        clips = generate_clips(
+            client,
+            model_name,
+            [gemini_file, prompt],
+            media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW if long_video else None,
+        )
+        if gameplay:
+            clips = pad_gameplay_clips(clips, duration)
     finally:
         try:
             client.files.delete(name=gemini_file.name)
         except Exception:
             pass
+        if upload_path != stored_path:
+            upload_path.unlink(missing_ok=True)
 
     return {
         "clips": clips,
         "model": model_name,
         "video_id": video_id,
         "duration_seconds": duration,
+    }
+
+
+@app.post("/api/analyze-gameplay")
+def analyze_gameplay(
+    video: Optional[UploadFile] = File(None),
+    video_id: Optional[str] = Form(None),
+    max_clips: int = Form(10),
+    min_seconds: float = Form(15),
+    max_seconds: float = Form(60),
+):
+    """
+    Gameplay with no speech: finds action from loudness and motion spikes locally, then a
+    free OpenRouter vision model (if a key is set) ranks and titles the candidates.
+    """
+    max_clips = max(1, min(MAX_CLIPS_LIMIT, max_clips))
+    min_seconds = min(max(min_seconds, 5.0), 170.0)
+    max_seconds = min(max(max_seconds, min_seconds + 5), 180.0)
+    video_id, stored_path, _ = resolve_source(video, video_id)
+    duration = probe_duration_seconds(stored_path)
+    started = time.time()
+    try:
+        result = gameplay_highlights.analyze(
+            stored_path, duration, max_clips, min_seconds, max_seconds
+        )
+    except gameplay_highlights.GameplayError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {
+        **result,
+        "video_id": video_id,
+        "duration_seconds": duration,
+        "timings": {"analyze_seconds": round(time.time() - started, 1)},
     }
 
 
@@ -745,6 +912,9 @@ def analyze_youtube_url(
     url: str = Form(...),
     selectedModel: str = Form("gemini-flash-latest"),
     max_clips: int = Form(10),
+    content_type: str = Form("talking"),
+    min_seconds: float = Form(15),
+    max_seconds: float = Form(60),
 ):
     """
     Detects clips in a public YouTube video. Gemini fetches the video itself, so nothing is
@@ -767,9 +937,14 @@ def analyze_youtube_url(
         word_timing=max_clips <= WORD_TIMING_CLIP_LIMIT,
         title=url.strip(),
         duration=None,
+        content_type=content_type,
+        min_seconds=min_seconds,
+        max_seconds=max_seconds,
     )
     video_part = types.Part(file_data=types.FileData(file_uri=url.strip()))
     clips = generate_clips(client, model_name, [video_part, prompt])
+    if content_type == "gameplay":
+        clips = pad_gameplay_clips(clips, None)
     return {"clips": clips, "model": model_name, "video_id": None}
 
 

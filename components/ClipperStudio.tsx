@@ -1303,7 +1303,8 @@ export default function ClipperStudio() {
   // Exact moments to clip (e.g. from a campaign brief); when set, the AI doesn't pick
   const [timestampsText, setTimestampsText] = useState<string>('');
   const [showTimestamps, setShowTimestamps] = useState<boolean>(false);
-  const [analysisEngine, setAnalysisEngine] = useState<'transcript' | 'gemini'>(
+  // 'gameplay' is Gemini watching a recording with no speech: it picks on-screen events
+  const [analysisEngine, setAnalysisEngine] = useState<'transcript' | 'gemini' | 'gameplay'>(
     'transcript'
   );
   const [llmModel, setLlmModel] = useState<string>(OPENROUTER_MODELS[0].id);
@@ -1414,6 +1415,8 @@ export default function ClipperStudio() {
     if (BACKEND_URL && (linkUrl || targetFile)) {
       const fromTimestamps = Boolean(timestampsText.trim());
       const useTranscript = analysisEngine === 'transcript' || fromTimestamps;
+      // Gameplay highlights run locally (sound + motion) with a free vision model ranking them
+      const gameplay = analysisEngine === 'gameplay' && !fromTimestamps;
       setSourceVideoId(null);
 
       // Links are downloaded on the backend first (0-30% of the bar), then analyzed by id
@@ -1428,7 +1431,7 @@ export default function ClipperStudio() {
             if (fraction !== null) setProgressPct(2 + Math.round(fraction * 28));
           });
         } catch (err: unknown) {
-          if (!useTranscript && YOUTUBE_LINK.test(linkUrl)) {
+          if (!useTranscript && !gameplay && YOUTUBE_LINK.test(linkUrl)) {
             geminiReadsLink = true; // Gemini can still watch public YouTube links itself
           } else {
             setPipelineError(err instanceof Error ? err.message : String(err));
@@ -1441,7 +1444,11 @@ export default function ClipperStudio() {
       }
 
       setProgressStageLabel(
-        geminiReadsLink
+        gameplay
+          ? downloadedId
+            ? 'Measuring sound and motion...'
+            : 'Uploading video...'
+          : geminiReadsLink
           ? 'Sending link to Gemini...'
           : downloadedId
             ? useTranscript
@@ -1457,7 +1464,11 @@ export default function ClipperStudio() {
           const next = Math.min(92, prev + 1);
           if (next >= 25) {
             setProgressStageLabel(
-              useTranscript
+              gameplay
+                ? next < 85
+                  ? 'Measuring sound and motion...'
+                  : 'Ranking the best moments...'
+                : useTranscript
                 ? fromTimestamps
                   ? 'Transcribing your moments...'
                   : next < 80
@@ -1487,10 +1498,15 @@ export default function ClipperStudio() {
           form.append('vocabulary', exportLayout.terms);
           form.append('min_seconds', String(exportLayout.minSeconds));
           form.append('max_seconds', String(exportLayout.maxSeconds));
+        } else if (gameplay) {
+          form.append('min_seconds', String(exportLayout.minSeconds));
+          form.append('max_seconds', String(exportLayout.maxSeconds));
         } else {
           form.append('selectedModel', selectedModel);
         }
-        const endpoint = geminiReadsLink
+        const endpoint = gameplay
+          ? 'analyze-gameplay'
+          : geminiReadsLink
           ? 'analyze-url'
           : fromTimestamps
             ? 'clips-from-timestamps'
@@ -1513,6 +1529,7 @@ export default function ClipperStudio() {
           }))
         );
         setActiveClipId(data.clips[0].clip_id);
+        if (analysisEngine === 'gameplay' && !fromTimestamps) setBurnInCaptions(false); // no speech
         setSourceVideoId(data.video_id ?? null);
         setSourceDuration(Number(data.duration_seconds) || 0);
         setPickedBy(typeof data.model === 'string' ? data.model : '');
@@ -2224,17 +2241,20 @@ export default function ClipperStudio() {
                   <select
                     value={analysisEngine}
                     onChange={(e) =>
-                      setAnalysisEngine(e.target.value as 'transcript' | 'gemini')
+                      setAnalysisEngine(e.target.value as 'transcript' | 'gemini' | 'gameplay')
                     }
                     className="w-full h-9 px-3 rounded-xl bg-canvas border border-line text-xs text-ink focus:outline-none focus:border-line"
                   >
                     <option value="transcript">Transcript (Whisper + OpenRouter)</option>
                     <option value="gemini">Gemini watches the video</option>
+                    <option value="gameplay">Gameplay highlights (no speech, free)</option>
                   </select>
                   <p className="text-[11px] text-ink-subtle">
                     {analysisEngine === 'transcript'
                       ? 'Precise word captions from the audio, no daily quota.'
-                      : 'Sees visuals too, but slow on long videos and has a daily quota.'}
+                      : analysisEngine === 'gameplay'
+                        ? 'Finds chases, crashes, shootouts and stunts from sound and motion spikes on your PC, then a free AI model ranks and titles them. No captions, no Gemini.'
+                        : 'Sees visuals too, but slow on long videos and has a daily quota.'}
                   </p>
                 </div>
 
