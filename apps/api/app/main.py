@@ -30,12 +30,9 @@ try:
     from vidgrab.server import build_router as build_download_router
 except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh clone
     raise SystemExit(
-        "ClipperX needs the vidgrab link downloader, which lives in a git submodule.
-"
-        "  git submodule update --init      (or clone with --recurse-submodules)
-"
-        "  pip install ./vidgrab
-"
+        "ClipperX needs the vidgrab link downloader, which lives in a git submodule.\n"
+        "  git submodule update --init      (or clone with --recurse-submodules)\n"
+        "  pip install ./vidgrab\n"
         f"Original error: {_exc}"
     )
 
