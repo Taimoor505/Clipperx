@@ -204,14 +204,6 @@ export default function TranscriptEditor({
     normalizeLinesWithWords(transcriptLines)
   );
 
-  // Sync when switching to a different clipId
-  useEffect(() => {
-    setLines(normalizeLinesWithWords(transcriptLines));
-    setActiveWordCoords(null);
-    setHoveredRange(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clipId]);
-
   // Active Word Popover State
   const [activeWordCoords, setActiveWordCoords] = useState<{
     lineIdx: number;
@@ -230,6 +222,16 @@ export default function TranscriptEditor({
     lineIdx: number;
     wordIdx?: number;
   } | null>(null);
+
+  // Switching to a different clip resets the editor (adjusting state during render, as React
+  // recommends, instead of an effect that renders twice)
+  const [syncedClipId, setSyncedClipId] = useState(clipId);
+  if (syncedClipId !== clipId) {
+    setSyncedClipId(clipId);
+    setLines(normalizeLinesWithWords(transcriptLines));
+    setActiveWordCoords(null);
+    setHoveredRange(null);
+  }
 
   // Action feedback badge state
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);

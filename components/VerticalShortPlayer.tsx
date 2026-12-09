@@ -20,7 +20,6 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import { detectContextualEmojis } from '@/lib/python-script';
 
 export type CaptionPresetName =
   | 'Hormozi Pop'
@@ -292,13 +291,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const words = synthesizeWordsForLine(line);
     const s = secondsToAssTime(line.start_offset);
     const e = secondsToAssTime(Math.min(clip.duration_seconds, line.end_offset));
-    const emojis = detectContextualEmojis(line.text);
 
-    if (emojis) {
-      events.push(
-        `Dialogue: 2,${s},${e},EmojiOverlay,,0,0,0,,{\\fad(60,60)\\fscx115\\fscy115}${emojis}`
-      );
-    }
 
     if (!enableKaraoke || words.length === 0) {
       events.push(
@@ -383,9 +376,16 @@ export default function VerticalShortPlayer({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  useEffect(() => {
+  // A different clip (or new range) starts over from its beginning, paused
+  const clipKey = `${clip.clip_id}|${clip.start_time}|${clip.end_time}|${videoFileUrl ?? ''}`;
+  const [syncedClipKey, setSyncedClipKey] = useState(clipKey);
+  if (syncedClipKey !== clipKey) {
+    setSyncedClipKey(clipKey);
     setElapsedInClip(0);
     setIsPlaying(false);
+  }
+
+  useEffect(() => {
     emaFaceXRef.current = 0.5;
     if (videoRef.current && videoFileUrl) {
       const vid = videoRef.current;
@@ -652,16 +652,9 @@ export default function VerticalShortPlayer({
 
         const safeZoneY = H - 275; // Placed inside middle-lower safe zone, above bottom captions & left of right action bar
         const safeCenterX = showSafeZoneGuides ? (W - 64) / 2 : W / 2;
-        const emojis = detectContextualEmojis(activeLine.text);
 
         ctx.save();
 
-        if (emojis) {
-          ctx.font = '30px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(emojis, safeCenterX, safeZoneY - 54);
-        }
 
         const isMinimalist =
           captionPreset === 'Minimalist Clean' ||

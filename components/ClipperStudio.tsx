@@ -42,7 +42,6 @@ import {
   PresetBar,
   appendCampaignOptions,
 } from './CampaignSettings';
-import { detectContextualEmojis } from '@/lib/python-script';
 import {
   API_BASE,
   apiFetch,
@@ -53,6 +52,7 @@ import {
   uploadVideo,
   type JobStatus,
 } from '@/lib/api';
+import { progressFromJob, type ContentType, type PipelineProgress } from '@/lib/pipeline';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -88,9 +88,9 @@ const OPENROUTER_MODELS: { id: string; label: string; free: boolean }[] = [
 
 /** Web only: the access key a protected ClipperX server asks for (kept in this browser). */
 function AccessKeyField() {
-  const [value, setValue] = useState('');
+  // Rendered only inside the client-side settings drawer, so reading storage here is safe
+  const [value, setValue] = useState(() => getAccessKey());
   const [saved, setSaved] = useState(false);
-  useEffect(() => setValue(getAccessKey()), []);
   return (
     <form
       className="space-y-2 pb-5 border-b border-line"
@@ -120,22 +120,6 @@ function AccessKeyField() {
       </div>
     </form>
   );
-}
-
-type PipelineProgress = { step: number; fraction: number | null; label: string };
-
-export type ContentType =
-  | 'podcast' | 'interview' | 'tutorial' | 'product' | 'gaming' | 'reaction' | 'talking_head';
-
-/** Maps a backend job's real stage to the step list shown while it works. */
-function progressFromJob(job: JobStatus): PipelineProgress {
-  const step =
-    job.stage === 'rank' ? 2
-      : job.stage === 'build' || job.stage === 'done' ? 3
-        : 1;
-  const label =
-    job.message || (job.status === 'queued' ? 'Waiting for the server to start' : 'Working');
-  return { step, fraction: job.stage === 'transcribe' ? job.progress : null, label };
 }
 
 const YOUTUBE_LINK = /^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//;
@@ -486,13 +470,7 @@ function MinimalVerticalClipCard({
           );
 
           const safeY = H * 0.72;
-          const emojis = detectContextualEmojis(activeLine.text);
 
-          if (emojis) {
-            ctx.font = '22px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(emojis, W / 2, safeY - 36);
-          }
 
           const isMinimalist =
             captionPreset === 'Clean Minimalist' ||
@@ -1201,6 +1179,9 @@ export default function ClipperStudio() {
   const layoutLoaded = useRef(false);
 
   useEffect(() => {
+    // Read after hydration on purpose: the static export is pre-rendered with defaults, and
+    // reading localStorage during render would make the first client render differ from it
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setExportLayout(loadExportLayout());
     layoutLoaded.current = true;
   }, []);
@@ -1210,6 +1191,8 @@ export default function ClipperStudio() {
     try {
       window.localStorage.setItem(EXPORT_LAYOUT_KEY, JSON.stringify(exportLayout));
     } catch {
+      // Storage quota is an external system: this is the only place its failure surfaces
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setLayoutError('Too big to remember after a reload; it still applies until you close the page.');
     }
   }, [exportLayout]);

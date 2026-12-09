@@ -25,8 +25,19 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
-from vidgrab import DownloadManager
-from vidgrab.server import build_router as build_download_router
+try:
+    from vidgrab import DownloadManager
+    from vidgrab.server import build_router as build_download_router
+except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh clone
+    raise SystemExit(
+        "ClipperX needs the vidgrab link downloader, which lives in a git submodule.
+"
+        "  git submodule update --init      (or clone with --recurse-submodules)
+"
+        "  pip install ./vidgrab
+"
+        f"Original error: {_exc}"
+    )
 
 from app import (candidates, config, edits, gameplay_highlights, jobs, reframe, security, storage,
                  transcript_pipeline)

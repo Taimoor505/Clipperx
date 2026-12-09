@@ -57,6 +57,12 @@ def _prepare_environment() -> None:
     os.environ.update({
         "CLIPPERX_DESKTOP": "1",
         "CLIPPERX_OUTPUT_DIR": output_dir,
+        # Uploads and link imports live with the app's data (cleaned after a day), never in
+        # the temp folder; campaign files are kept until the user deletes them
+        "CLIPPERX_DATA_DIR": str(DATA_DIR),
+        "CLIPPERX_ASSET_TTL_HOURS": "0",
+        # One local user: no rate limit on their own machine
+        "CLIPPERX_RATE_LIMIT_PER_HOUR": "0",
         "HF_HOME": str(DATA_DIR / "models"),
         "TRANSCRIPT_CACHE_DIR": str(DATA_DIR / "transcripts"),
         "YUNET_MODEL": str(_bundled("models", "face_detection_yunet_2023mar.onnx")),
