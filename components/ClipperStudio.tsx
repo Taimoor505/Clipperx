@@ -30,7 +30,7 @@ import {
   TranscriptLine,
   CaptionPresetName,
   timestampToSeconds,
-} from './VerticalShortPlayer';
+} from '@/lib/clip';
 import TranscriptEditor from './TranscriptEditor';
 import CaptionStylePicker from './CaptionStylePicker';
 import ViralityInsightsModal from './ViralityInsightsModal';
@@ -237,15 +237,28 @@ function clipFileName(clip: ViralClipSegment): string {
   return `${String(clip.clip_id).padStart(2, '0')} - ${title}.mp4`;
 }
 
+type RenderQa = { ok: boolean; problems: string[] };
+
+function parseQa(raw: unknown): string[] {
+  if (!raw) return [];
+  try {
+    const qa = (typeof raw === 'string' ? JSON.parse(raw) : raw) as RenderQa;
+    return qa.ok ? [] : (qa.problems ?? []).map(String);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Renders one clip on the backend (real FFmpeg) and saves the MP4: into the clips folder in
- * the desktop app (returns its path), or as a browser download (returns null).
+ * the desktop app (savedTo is its path), or as a browser download (savedTo null). `problems`
+ * are what the backend's automatic check found wrong with the file, empty when it passed.
  */
 async function renderAndSaveClip(
   clip: ViralClipSegment,
   sourceVideoId: string,
   options: RenderOptions
-): Promise<string | null> {
+): Promise<{ savedTo: string | null; problems: string[] }> {
   const form = new FormData();
   form.append('video_id', sourceVideoId);
   // Captions are timed against the AI's original range; a trim is sent as offsets from it
@@ -274,7 +287,11 @@ async function renderAndSaveClip(
     form.append('filename', clipFileName(clip));
   }
   const response = await apiFetch('/api/render', { method: 'POST', body: form, timeoutMs: 30 * 60_000 });
-  if (IS_DESKTOP) return (await response.json()).saved_to as string;
+  if (IS_DESKTOP) {
+    const body = await response.json();
+    return { savedTo: body.saved_to as string, problems: parseQa(body.qa) };
+  }
+  const problems = parseQa(response.headers.get('X-ClipperX-QA'));
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -284,7 +301,7 @@ async function renderAndSaveClip(
   a.click();
   document.body.removeChild(a);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return null;
+  return { savedTo: null, problems };
 }
 
 /** Desktop app: reveal a saved clip (or the clips folder) in File Explorer. */
@@ -377,8 +394,9 @@ function MinimalVerticalClipCard({
       const H = canvas.height;
       ctx.clearRect(0, 0, W, H);
 
-      const sentenceIdx = Math.floor(tSec / 4.5);
-      const zoom = dynamicZoom && sentenceIdx % 2 === 1 ? 1.12 : 1.0;
+      // The render zooms only on highlighted words, never on a timer; the preview shows the
+      // framing without zooms rather than guess where they land
+      const zoom = 1.0;
 
       const vid = videoRef.current;
       const hasReadyVideo = vid && videoFileUrl && vid.readyState >= 2;
@@ -546,7 +564,6 @@ function MinimalVerticalClipCard({
       captionPreset,
       clip.hook_transcript,
       clip.transcript_lines,
-      dynamicZoom,
       isPlaying,
       videoFileUrl,
       exportLayout.framing,
@@ -620,7 +637,7 @@ function MinimalVerticalClipCard({
     }
     setIsDownloading(true);
     try {
-      const savedTo = await renderAndSaveClip(clip, sourceVideoId, {
+      const { savedTo, problems } = await renderAndSaveClip(clip, sourceVideoId, {
         broll,
         burnInCaptions,
         dynamicZoom,
@@ -628,6 +645,9 @@ function MinimalVerticalClipCard({
         exportLayout,
       });
       if (savedTo) onSaved(savedTo);
+      if (problems.length) {
+        window.alert(`The clip was saved, but the automatic check found:\n\n${problems.join('\n')}`);
+      }
       setDownloadedDone(true);
       window.setTimeout(() => setDownloadedDone(false), 2500);
     } catch (err: unknown) {
@@ -1406,11 +1426,12 @@ export default function ClipperStudio() {
     }
     const queue = rankedClips.filter((c) => batchSelectedClipIds.includes(c.clip_id));
     const failed: string[] = [];
+    const flagged: string[] = [];
     let saved = 0;
     for (let i = 0; i < queue.length; i++) {
       setBatchProgress({ done: i, total: queue.length });
       try {
-        const savedTo = await renderAndSaveClip(queue[i], sourceVideoId, {
+        const { savedTo, problems } = await renderAndSaveClip(queue[i], sourceVideoId, {
           broll: brollByClip[queue[i].clip_id] ?? [],
           burnInCaptions,
           dynamicZoom,
@@ -1418,6 +1439,7 @@ export default function ClipperStudio() {
           exportLayout,
         });
         if (savedTo) saved += 1;
+        if (problems.length) flagged.push(`${queue[i].title}: ${problems.join(' ')}`);
       } catch {
         failed.push(queue[i].title);
       }
@@ -1426,6 +1448,7 @@ export default function ClipperStudio() {
     setBatchSelectedClipIds([]);
     if (saved) setSavedNotice({ count: saved, path: null });
     if (failed.length) window.alert(`Couldn't render: ${failed.join(', ')}`);
+    if (flagged.length) window.alert(`The automatic check found problems:\n\n${flagged.join('\n')}`);
   };
 
   const handleResetToStep1 = () => {

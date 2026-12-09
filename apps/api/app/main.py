@@ -36,8 +36,8 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh c
         f"Original error: {_exc}"
     )
 
-from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, reframe, security, storage,
-                 transcript_pipeline)
+from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, reframe, render_qa,
+                 security, storage, transcript_pipeline)
 
 config.setup_logging()
 log = logging.getLogger("clipperx.api")
@@ -460,7 +460,7 @@ class CaptionStyle(BaseModel):
     highlight_color: str = "#3DDC84"  # numbers, money, names and brands
     outline_color: str = "#000000"
     uppercase: bool = True
-    words_per_line: int = Field(0, ge=0, le=12)  # 0 keeps the transcript's lines (up to 6 words)
+    words_per_line: int = Field(0, ge=0, le=12)  # 0 = edits.DEFAULT_WORDS_PER_LINE (2-4, balanced)
     animation: str = "karaoke"  # karaoke | pop | none
     position: str = "lower"  # bottom | lower | middle | top
     y: Optional[float] = Field(None, ge=3, le=95)  # custom height, % of the video area from the bottom
@@ -1480,7 +1480,10 @@ def render_vertical_short(
         hits = set(bleeps)
         words = [{**w, "word": edits.mask_word(w["word"])} if (w["start_time"], w["end_time"]) in hits else w
                  for w in words]
-    punches = edits.punch_moments(words, lambda word: _is_keyword(word, terms)) if punch_zoom else []
+    # Zooms only where something is said that deserves one (numbers, names, highlighted terms),
+    # never on a timer: a zoom with no reason reads as a glitch
+    punches = (edits.punch_moments(words, lambda word: _is_keyword(word, terms))
+               if punch_zoom or dynamic_zoom else [])
     keep = edits.speech_intervals(words, length, max(0.3, silence_gap)) if cut_silences else [(0.0, length)]
     if segments_json.strip():
         try:
@@ -1493,7 +1496,8 @@ def render_vertical_short(
         keep = edits.intersect(keep, [p for p in parts if p[1] - p[0] > 0.05]) or [(0.0, length)]
     tmap = edits.TimeMap(keep, speed)
     duration = tmap.duration
-    caption_lines = edits.group_lines(edits.remap_words(words, tmap), style.words_per_line or 6)
+    caption_lines = edits.group_lines(edits.remap_words(words, tmap),
+                                      style.words_per_line or edits.DEFAULT_WORDS_PER_LINE)
 
     # Banner: full canvas width, at most 30% of the height; the video gets what's left
     BH = 0
@@ -1516,12 +1520,7 @@ def render_vertical_short(
         layout = "speaker"
     else:
         fg_w, fg_h = fit_inside(src_w, src_h, AW, AH)
-        if dynamic_zoom and not punches:
-            # zoompan needs explicit size and fps, or it distorts and drifts out of audio sync
-            fg = (f"scale={fg_w}:{fg_h},zoompan=z='if(mod(floor(time/4.5),2),1.12,1.0)':d=1"
-                  f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={fg_w}x{fg_h}:fps={src_fps}")
-        else:
-            fg = f"scale={fg_w}:{fg_h}"
+        fg = f"scale={fg_w}:{fg_h}"
         next_input = 1
         if banner_behind:
             # The campaign's banner behind the video: a darkened, blurred copy fills the frame
@@ -1706,11 +1705,25 @@ def render_vertical_short(
             audio_filters.append(f"[music]atrim=0:{duration:.3f}[mixed]")
         audio = "mixed"
 
-    audio_map = ["-map", f"[{audio}]"] if audio_filters else ["-map", "0:a?"]
+    if audio:
+        # Finish: -14 LUFS / -1.5 dBTP like the platforms play shorts, and short fades so the
+        # first and last samples don't click. loudnorm works at 192 kHz, so resample back.
+        fade_out = max(0.0, duration - 0.15)
+        audio_filters.append(
+            f"[{audio}]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+            f"afade=t=in:d=0.03,afade=t=out:st={fade_out:.3f}:d=0.15[finished]"
+        )
+        audio = "finished"
+
+    # Constant frame rate from the first filter on: phone footage is often variable frame
+    # rate, and frame-counting steps (silence cuts) would drift out of sync with the audio
+    filters = [f"[0:v]fps={src_fps}[src]"] + [f.replace("[0:v]", "[src]") for f in filters]
+    audio_map = ["-map", f"[{audio}]"] if audio else []
     render_cmd = [
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filters + audio_filters),
         "-map", f"[{canvas}]", *audio_map,
+        "-fps_mode", "cfr", "-r", src_fps,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.3f}", "-shortest", "-movflags", "+faststart",
         str(final_path),
@@ -1718,17 +1731,19 @@ def render_vertical_short(
     run_ffmpeg(render_cmd, cwd=workdir)
     if intro_path or outro_path:
         final_path = add_intro_outro(final_path, intro_path, outro_path, workdir, W, H, fps)
+    qa = render_qa.check(final_path, (W, H), None if intro_path or outro_path else duration,
+                         expect_audio=bool(audio))
 
     output_dir = os.environ.get("CLIPPERX_OUTPUT_DIR")
     if save and output_dir:
         saved = save_to_output(final_path, Path(output_dir), filename or f"clipperx_short_{W}x{H}.mp4")
         shutil.rmtree(workdir, ignore_errors=True)
-        return {"saved_to": str(saved), "layout": layout}
+        return {"saved_to": str(saved), "layout": layout, "qa": qa}
 
     return FileResponse(
         path=str(final_path),
         media_type="video/mp4",
         filename=f"clipperx_short_{W}x{H}.mp4",
-        headers={"X-ClipperX-Layout": layout},
+        headers={"X-ClipperX-Layout": layout, "X-ClipperX-QA": json.dumps(qa, separators=(",", ":"))},
         background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
     )

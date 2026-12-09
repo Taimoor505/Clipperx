@@ -5,7 +5,7 @@ import { apiFetch, apiJson } from '@/lib/api';
 import { motion } from 'motion/react';
 import { Check, Copy, Loader2, Save, Trash2, X } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
-import type { ViralClipSegment } from './VerticalShortPlayer';
+import type { ViralClipSegment } from '@/lib/clip';
 
 /** A campaign file kept on the backend (music, intro, outro), referred to by id. */
 export type AssetRef = { id: string; name: string } | null;
@@ -21,7 +21,7 @@ export type CampaignOptions = {
   captionActiveColor: string; // '' follows the caption style preset
   captionHighlightColor: string;
   captionUppercase: boolean;
-  captionWordsPerLine: number; // 0 keeps the transcript's lines
+  captionWordsPerLine: number; // 0 = the backend default, 2-4 words balanced
   captionAnimation: 'karaoke' | 'pop' | 'none';
   captionPosition: 'bottom' | 'lower' | 'middle' | 'top';
   captionBox: boolean;
@@ -348,7 +348,7 @@ export function CampaignSettingsSections({
               onChange={(e) => onChange({ captionWordsPerLine: Number(e.target.value) })}
               className={inputClass}
             >
-              <option value={0}>Auto</option>
+              <option value={0}>Auto (2 to 4)</option>
               {[1, 2, 3, 4, 5, 6, 8].map((n) => (
                 <option key={n} value={n}>{n}</option>
               ))}

@@ -3,8 +3,8 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X } from 'lucide-react';
-import { timestampToSeconds } from './VerticalShortPlayer';
-import type { ViralClipSegment } from './VerticalShortPlayer';
+import { timestampToSeconds } from '@/lib/clip';
+import type { ViralClipSegment } from '@/lib/clip';
 
 export interface ViralityInsightsModalProps {
   clip?: ViralClipSegment | null;

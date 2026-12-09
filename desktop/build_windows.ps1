@@ -57,6 +57,8 @@ open(r'$yunet', 'wb').write(data)
     --hidden-import app.jobs `
     --hidden-import app.security `
     --hidden-import app.storage `
+    --hidden-import app.editorial `
+    --hidden-import app.render_qa `
     --collect-data faster_whisper `
     --collect-binaries ctranslate2 `
     --collect-binaries onnxruntime `
