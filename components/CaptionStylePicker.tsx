@@ -209,8 +209,10 @@ export default function CaptionStylePicker({
   const [activeWordIdx, setActiveWordIdx] = useState<number>(2);
   const [copiedAssStyle, setCopiedAssStyle] = useState<boolean>(false);
 
-  // Sync if parent changes selectedPreset prop externally
-  useEffect(() => {
+  // Follow the parent's selectedPreset (adjusted during render, not in an effect)
+  const [syncedPreset, setSyncedPreset] = useState(selectedPreset);
+  if (syncedPreset !== selectedPreset) {
+    setSyncedPreset(selectedPreset);
     const mapped: CaptionPresetId =
       selectedPreset === 'Minimalist Clean'
         ? 'Clean Minimalist'
@@ -223,8 +225,7 @@ export default function CaptionStylePicker({
         setStyleConfig({ ...presetObj.config });
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPreset]);
+  }
 
   const sampleWords = sampleHookText
     .trim()

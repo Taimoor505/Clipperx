@@ -28,20 +28,40 @@ def flatten_words(lines: List[dict]) -> List[dict]:
     return words
 
 
+# Short-form captions read best at 2-4 words a line: one glance per line
+DEFAULT_WORDS_PER_LINE = 4
+
+
 def group_lines(words: List[dict], max_words: int) -> List[dict]:
-    """Caption lines of at most `max_words`, also breaking on pauses and sentence ends."""
-    lines, current = [], []
+    """
+    Caption lines of at most `max_words`. Phrases end on pauses and sentence ends, and a
+    phrase longer than `max_words` is split into near-equal lines (5 words: 3 + 2, never 4 + 1)
+    so no line is a lone dangling word.
+    """
+    max_words = max(1, max_words)
+    phrases, current = [], []
     for i, w in enumerate(words):
         current.append(w)
         next_gap = words[i + 1]["start_time"] - w["end_time"] if i + 1 < len(words) else 99
-        if len(current) >= max_words or next_gap > 0.6 or w["word"][-1:] in ".?!":
-            lines.append({
-                "start_offset": current[0]["start_time"],
-                "end_offset": current[-1]["end_time"],
-                "text": " ".join(x["word"] for x in current),
-                "words": current,
-            })
+        if next_gap > 0.6 or w["word"][-1:] in ".?!":
+            phrases.append(current)
             current = []
+    if current:
+        phrases.append(current)
+    lines = []
+    for phrase in phrases:
+        count = -(-len(phrase) // max_words)  # ceil
+        size, extra = divmod(len(phrase), count)
+        at = 0
+        for n in range(count):
+            part = phrase[at:at + size + (1 if n < extra else 0)]
+            at += len(part)
+            lines.append({
+                "start_offset": part[0]["start_time"],
+                "end_offset": part[-1]["end_time"],
+                "text": " ".join(x["word"] for x in part),
+                "words": part,
+            })
     return lines
 
 

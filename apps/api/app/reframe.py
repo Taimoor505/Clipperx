@@ -196,7 +196,8 @@ def plan(
     except Exception:  # noqa: BLE001 - framing is a nicety; fall back to the blur layout
         return None
     if not shots:
-        return None if not force else {"crop_w": crop_w, "segments": [(0.0, 1e9, (src_w - crop_w) // 2)]}
+        return None if not force else {"crop_w": crop_w, "segments": [(0.0, 1e9, (src_w - crop_w) // 2)],
+                                       "cuts": [0.0]}
 
     scale = src_w / SAMPLE_W
     sample_crop_w = crop_w / scale
@@ -217,13 +218,33 @@ def plan(
             segments[-1] = (segments[-1][0], e, segments[-1][2])
         else:
             segments.append((s, e, left))
-    return {"crop_w": crop_w, "segments": segments}
+    return {"crop_w": crop_w, "segments": segments, "cuts": [shot.start for shot in shots]}
+
+
+PAN_SECONDS = 0.6  # how long a reframing move takes inside one camera shot
+CUT_TOLERANCE = 0.25  # a framing change this close to a camera cut happens on the cut
 
 
 def crop_filter(framing: dict, src_h: int, out_w: int, out_h: int) -> str:
-    """An FFmpeg crop + scale chain whose x position jumps between the planned segments."""
+    """
+    An FFmpeg crop + scale chain that follows the planned framing. On a camera cut the crop
+    changes on the same frame (moving there would look like a mistake); inside a shot it pans
+    to the new speaker with an ease-in-out curve, which reads as a camera operator, not a jump.
+    """
     segments = framing["segments"]
+    cuts = framing.get("cuts") or []
     expr = str(segments[-1][2])
-    for s, e, left in reversed(segments[:-1]):
-        expr = f"if(lt(t\\,{e:.3f})\\,{left}\\,{expr})"
+    for i in range(len(segments) - 2, -1, -1):
+        _, boundary, left = segments[i]
+        nxt = segments[i + 1]
+        on_cut = any(abs(boundary - c) <= CUT_TOLERANCE for c in cuts)
+        span = min(PAN_SECONDS, max(0.05, (nxt[1] - nxt[0]) / 2))
+        if on_cut or left == nxt[2]:
+            step = expr
+        else:
+            # smoothstep: p*p*(3-2p), p = how far into the pan we are, 0..1
+            p = f"clip((t-{boundary:.3f})/{span:.3f}\\,0\\,1)"
+            moving = f"{left}+({nxt[2] - left})*{p}*{p}*(3-2*{p})"
+            step = f"if(lt(t\\,{boundary + span:.3f})\\,{moving}\\,{expr})"
+        expr = f"if(lt(t\\,{boundary:.3f})\\,{left}\\,{step})"
     return f"crop={framing['crop_w']}:{src_h}:{expr}:0,scale={out_w}:{out_h},setsar=1"

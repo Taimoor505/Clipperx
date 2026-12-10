@@ -57,6 +57,12 @@ def _prepare_environment() -> None:
     os.environ.update({
         "CLIPPERX_DESKTOP": "1",
         "CLIPPERX_OUTPUT_DIR": output_dir,
+        # Uploads and link imports live with the app's data (cleaned after a day), never in
+        # the temp folder; campaign files are kept until the user deletes them
+        "CLIPPERX_DATA_DIR": str(DATA_DIR),
+        "CLIPPERX_ASSET_TTL_HOURS": "0",
+        # One local user: no rate limit on their own machine
+        "CLIPPERX_RATE_LIMIT_PER_HOUR": "0",
         "HF_HOME": str(DATA_DIR / "models"),
         "TRANSCRIPT_CACHE_DIR": str(DATA_DIR / "transcripts"),
         "YUNET_MODEL": str(_bundled("models", "face_detection_yunet_2023mar.onnx")),
@@ -153,6 +159,15 @@ def _build_app():
         else:
             os.startfile(str(target))  # noqa: S606 - opens the user's own clips folder
         return {"ok": True}
+
+    @app.middleware("http")
+    async def revalidate_pages(request, call_next):
+        # The window keeps its browser cache between launches; without this a rebuilt app
+        # can keep showing the old page. Hashed /_next/static files stay cacheable.
+        response = await call_next(request)
+        if not request.url.path.startswith(("/api/", "/_next/static/")):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     # The static frontend answers everything that isn't an API route
     app.mount("/", StaticFiles(directory=str(_bundled("web")), html=True), name="web")

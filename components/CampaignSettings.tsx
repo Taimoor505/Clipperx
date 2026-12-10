@@ -1,10 +1,11 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { apiFetch, apiJson } from '@/lib/api';
 import { motion } from 'motion/react';
 import { Check, Copy, Loader2, Save, Trash2, X } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
-import type { ViralClipSegment } from './VerticalShortPlayer';
+import type { ViralClipSegment } from '@/lib/clip';
 
 /** A campaign file kept on the backend (music, intro, outro), referred to by id. */
 export type AssetRef = { id: string; name: string } | null;
@@ -20,7 +21,7 @@ export type CampaignOptions = {
   captionActiveColor: string; // '' follows the caption style preset
   captionHighlightColor: string;
   captionUppercase: boolean;
-  captionWordsPerLine: number; // 0 keeps the transcript's lines
+  captionWordsPerLine: number; // 0 = the backend default, 2-4 words balanced
   captionAnimation: 'karaoke' | 'pop' | 'none';
   captionPosition: 'bottom' | 'lower' | 'middle' | 'top';
   captionBox: boolean;
@@ -81,8 +82,8 @@ export const DEFAULT_CAMPAIGN_OPTIONS: CampaignOptions = {
   musicDuck: true,
   intro: null,
   outro: null,
-  minSeconds: 15,
-  maxSeconds: 90,
+  minSeconds: 18,
+  maxSeconds: 45,
   hashtags: '',
   tagsYoutube: '',
   tagsInstagram: '',
@@ -137,14 +138,10 @@ export function appendCampaignOptions(form: FormData, o: CampaignOptions, clipTi
   if (o.outro) form.append('outro_asset', o.outro.id);
 }
 
-async function uploadAsset(backendUrl: string, file: File): Promise<AssetRef> {
+async function uploadAsset(file: File): Promise<AssetRef> {
   const form = new FormData();
   form.append('file', file, file.name);
-  const response = await fetch(`${backendUrl}/api/assets`, { method: 'POST', body: form });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.detail || `Upload failed (${response.status})`);
-  }
+  const response = await apiFetch('/api/assets', { method: 'POST', body: form, timeoutMs: 30 * 60_000 });
   const saved = await response.json();
   return { id: saved.asset_id, name: file.name };
 }
@@ -250,7 +247,7 @@ function AssetPicker({
           type="file"
           accept={accept}
           className="sr-only"
-          disabled={busy || !backendUrl}
+          disabled={busy}
           onChange={async (e) => {
             const file = e.target.files?.[0];
             e.target.value = '';
@@ -258,7 +255,7 @@ function AssetPicker({
             setBusy(true);
             setError(null);
             try {
-              onChange(await uploadAsset(backendUrl, file));
+              onChange(await uploadAsset(file));
             } catch (err: unknown) {
               setError(err instanceof Error ? err.message : String(err));
             } finally {
@@ -351,7 +348,7 @@ export function CampaignSettingsSections({
               onChange={(e) => onChange({ captionWordsPerLine: Number(e.target.value) })}
               className={inputClass}
             >
-              <option value={0}>Auto</option>
+              <option value={0}>Auto (2 to 4)</option>
               {[1, 2, 3, 4, 5, 6, 8].map((n) => (
                 <option key={n} value={n}>{n}</option>
               ))}
@@ -637,34 +634,19 @@ export function CampaignSettingsSections({
 // --- Campaign presets ----------------------------------------------------------------------
 
 export type CampaignPreset<T> = { name: string; settings: T };
-const LOCAL_PRESETS_KEY = 'clipperx.presets';
 
-async function loadPresets<T>(backendUrl: string): Promise<CampaignPreset<T>[]> {
-  if (backendUrl) {
-    const response = await fetch(`${backendUrl}/api/presets`);
-    if (response.ok) return (await response.json()).presets ?? [];
-  }
-  try {
-    return JSON.parse(window.localStorage.getItem(LOCAL_PRESETS_KEY) || '[]');
-  } catch {
-    return [];
-  }
+// Saved on the backend, per browser (its client id) or for the one desktop user
+async function loadPresets<T>(): Promise<CampaignPreset<T>[]> {
+  const data = await apiJson<{ presets?: CampaignPreset<T>[] }>('/api/presets');
+  return data.presets ?? [];
 }
 
-async function storePresets<T>(backendUrl: string, presets: CampaignPreset<T>[]): Promise<void> {
-  if (backendUrl) {
-    const response = await fetch(`${backendUrl}/api/presets`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ presets }),
-    });
-    if (!response.ok) {
-      const body = await response.json().catch(() => null);
-      throw new Error(body?.detail || `Saving failed (${response.status})`);
-    }
-    return;
-  }
-  window.localStorage.setItem(LOCAL_PRESETS_KEY, JSON.stringify(presets));
+async function storePresets<T>(presets: CampaignPreset<T>[]): Promise<void> {
+  await apiFetch('/api/presets', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ presets }),
+  });
 }
 
 /** Pick, save, update and delete named campaign presets (all export settings at once). */
@@ -685,7 +667,7 @@ export function PresetBar<T>({
   const nameRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    loadPresets<T>(backendUrl).then(setPresets).catch(() => setPresets([]));
+    loadPresets<T>().then(setPresets).catch(() => setPresets([]));
   }, [backendUrl]);
   useEffect(() => {
     if (naming) nameRef.current?.focus();
@@ -693,7 +675,7 @@ export function PresetBar<T>({
 
   const persist = async (next: CampaignPreset<T>[], message: string) => {
     try {
-      await storePresets(backendUrl, next);
+      await storePresets(next);
       setPresets(next);
       setStatus(message);
       window.setTimeout(() => setStatus(null), 2000);
@@ -826,7 +808,9 @@ export function PresetBar<T>({
 // --- Post caption --------------------------------------------------------------------------
 
 function postText(clip: ViralClipSegment, o: CampaignOptions, tags: string): string {
-  return [clip.title, '', [o.hashtags.trim(), tags.trim()].filter(Boolean).join(' ')].join('\n').trim();
+  // The model's description and hashtags come first; the campaign's required tags are added
+  const hashtags = [...(clip.hashtags ?? []), o.hashtags.trim(), tags.trim()].filter(Boolean).join(' ');
+  return [clip.title, clip.description ?? '', hashtags].filter(Boolean).join('\n\n').trim();
 }
 
 function CopyBox({ label, initial }: { label: string; initial: string }) {

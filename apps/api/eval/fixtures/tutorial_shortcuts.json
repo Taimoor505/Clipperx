@@ -1,0 +1,24 @@
+{
+  "name": "tutorial_shortcuts",
+  "content_type": "tutorial",
+  "about": "A tutorial with one complete tip and a recap that depends on earlier context. The recap must not be picked.",
+  "sentences": [
+    "Welcome back to the channel, today we're doing keyboard shortcuts.",
+    "Before we start, make sure you've updated to the latest version.",
+    "The fastest way to rename a file is to press F2 instead of right clicking.",
+    "Select the file, press F2, type the new name and hit enter.",
+    "If you select several files first, F2 renames all of them in one go.",
+    "Windows numbers them for you, so you get photo one, photo two and so on.",
+    "That alone saves me about ten minutes every week.",
+    "Now, as I showed you earlier, that menu from the first step works here too.",
+    "So just do the same thing again with this one.",
+    "And that's it for today, see you in the next one."
+  ],
+  "expected": [[2, 6]],
+  "recorded_answer": {"clips": [
+    {"start_id": 2, "end_id": 6, "hook_sentence_id": 2, "title": "Rename files with F2",
+     "hook_line": "Stop right clicking to rename", "description": "F2 renames files fast.", "hashtags": ["#windows", "#tips", "#productivity"],
+     "scores": {"hook": 7, "emotion": 3, "curiosity": 6, "standalone": 9, "payoff": 7, "shareability": 7, "visual": 6, "ending": 8},
+     "confidence": 0.85, "explanation": "Self-contained tip with a concrete result."}
+  ]}
+}

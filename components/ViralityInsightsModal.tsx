@@ -3,14 +3,26 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X } from 'lucide-react';
-import { timestampToSeconds } from './VerticalShortPlayer';
-import type { ViralClipSegment } from './VerticalShortPlayer';
+import { timestampToSeconds } from '@/lib/clip';
+import type { ViralClipSegment } from '@/lib/clip';
 
 export interface ViralityInsightsModalProps {
   clip?: ViralClipSegment | null;
   isOpen: boolean;
   onClose: () => void;
 }
+
+/** Labels for the backend rubric keys (apps/api/app/editorial.py RUBRIC_LABELS) */
+const RUBRIC_LABELS: Record<string, string> = {
+  hook: 'Hook strength',
+  emotion: 'Emotional engagement',
+  curiosity: 'Curiosity / retention',
+  standalone: 'Standalone context',
+  payoff: 'Story / payoff',
+  shareability: 'Shareability',
+  visual: 'Visual potential',
+  ending: 'Ending quality',
+};
 
 function clock(total: number): string {
   const s = Math.max(0, Math.round(total));
@@ -20,11 +32,18 @@ function clock(total: number): string {
   return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
+function modelName(id: string): string {
+  return id.split('/').pop()?.replace(':free', ' (free)') || id;
+}
+
 /**
- * Why a clip was picked: only what the clip-picking model actually returned (its score,
- * the opening line, and its reasoning) plus where the clip sits in the source video.
+ * Why a clip was picked: only what the model returned (rubric, confidence, reasoning) and
+ * what the backend computed from it (weighted score, review flags), plus where the clip sits.
  */
 export default function ViralityInsightsModal({ clip, isOpen, onClose }: ViralityInsightsModalProps) {
+  const rubric = clip?.rubric ? Object.entries(clip.rubric) : [];
+  const reasons = clip?.review_reasons ?? [];
+  const explanation = clip?.explanation || clip?.reasoning;
   return (
     <AnimatePresence>
       {isOpen && clip && (
@@ -43,7 +62,7 @@ export default function ViralityInsightsModal({ clip, isOpen, onClose }: Viralit
             exit={{ y: 8, opacity: 0 }}
             transition={{ duration: 0.15 }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-xl border border-line bg-surface p-6 shadow-lg"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-xl border border-line bg-surface p-6 shadow-lg"
           >
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -77,6 +96,37 @@ export default function ViralityInsightsModal({ clip, isOpen, onClose }: Viralit
               </div>
             </dl>
 
+            {reasons.length > 0 && (
+              <div className="mt-5 rounded-lg border border-line bg-surface-2 px-3 py-2.5">
+                <h4 className="text-xs font-medium text-ink">Worth checking before you post</h4>
+                <ul className="mt-1 list-disc pl-4 text-sm text-ink-muted space-y-0.5">
+                  {reasons.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {rubric.length > 0 && (
+              <div className="mt-5">
+                <h4 className="text-xs text-ink-muted">How the model rated it (0&ndash;10)</h4>
+                <ul className="mt-2 space-y-1.5">
+                  {rubric.map(([key, value]) => (
+                    <li key={key} className="grid grid-cols-[1fr_auto] items-center gap-x-3 text-sm">
+                      <span>{RUBRIC_LABELS[key] ?? key}</span>
+                      <span className="tabular-nums text-ink-muted">{value}</span>
+                      <span className="col-span-2 h-1.5 rounded-full bg-surface-2 overflow-hidden" aria-hidden>
+                        <span
+                          className="block h-full rounded-full bg-accent"
+                          style={{ width: `${Math.max(0, Math.min(10, value)) * 10}%` }}
+                        />
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             {clip.hook_transcript && (
               <div className="mt-5">
                 <h4 className="text-xs text-ink-muted">Opening line</h4>
@@ -84,16 +134,34 @@ export default function ViralityInsightsModal({ clip, isOpen, onClose }: Viralit
               </div>
             )}
 
-            {clip.reasoning && (
+            {clip.hook_line && (
               <div className="mt-4">
-                <h4 className="text-xs text-ink-muted">What the model saw</h4>
-                <p className="mt-1 text-sm leading-relaxed text-ink">{clip.reasoning}</p>
+                <h4 className="text-xs text-ink-muted">On-screen hook</h4>
+                <p className="mt-1 text-sm">{clip.hook_line}</p>
               </div>
             )}
 
+            {explanation && (
+              <div className="mt-4">
+                <h4 className="text-xs text-ink-muted">What the model saw</h4>
+                <p className="mt-1 text-sm leading-relaxed text-ink">{explanation}</p>
+              </div>
+            )}
+
+            {clip.lead_in_cut && (
+              <p className="mt-4 text-sm text-ink-muted">
+                The clip starts on its strongest line, so some build-up before it was cut.
+              </p>
+            )}
+
             <p className="mt-5 text-xs text-ink-subtle">
-              The score is the clip-picking model&rsquo;s own 0&ndash;100 estimate of how well the
-              moment works as a short. It isn&rsquo;t measured from real views.
+              {rubric.length > 0
+                ? 'The score is a weighted sum of the ratings above, computed by ClipperX. '
+                : 'The score is the model’s own 0–100 estimate. '}
+              It is a guide to editing quality, not a prediction of views.
+              {typeof clip.confidence === 'number' &&
+                ` Model confidence: ${Math.round(clip.confidence * 100)}%.`}
+              {clip.model && ` Picked by ${modelName(clip.model)}.`}
             </p>
           </motion.div>
         </motion.div>
