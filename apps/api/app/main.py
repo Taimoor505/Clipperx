@@ -4,6 +4,7 @@ ClipperX Backend Worker — FastAPI + Gemini Multimodal API + FFmpeg 9:16 Pipeli
 
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -23,62 +25,102 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
-from vidgrab import DownloadManager
-from vidgrab.server import build_router as build_download_router
+try:
+    from vidgrab import DownloadManager
+    from vidgrab.server import build_router as build_download_router
+except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh clone
+    raise SystemExit(
+        "ClipperX needs the vidgrab link downloader, which lives in a git submodule.\n"
+        "  git submodule update --init      (or clone with --recurse-submodules)\n"
+        "  pip install ./vidgrab\n"
+        f"Original error: {_exc}"
+    )
 
-from app import edits, reframe, transcript_pipeline
+from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, reframe, render_qa,
+                 security, storage, transcript_pipeline)
+
+config.setup_logging()
+log = logging.getLogger("clipperx.api")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    storage.ensure_dirs()
+    storage.start_janitor()
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if not shutil.which(tool)]
+    if missing:
+        log.error("missing tools=%s: rendering and analysis will fail until FFmpeg is installed", missing)
+    yield
+
 
 app = FastAPI(
-    title="ClipperX FastAPI + FFmpeg Worker",
-    version="2.0.0",
-    description="Multimodal viral clip detection and 9:16 vertical FFmpeg rendering worker.",
+    lifespan=lifespan,
+    title="ClipperX API",
+    version="2.1.0",
+    description="Finds standalone moments in long videos and renders them as vertical clips.",
 )
 
+# Added first = runs inside CORS, so 401/429 answers still carry CORS headers
+app.add_middleware(security.SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=config.CORS_ORIGINS,
+    # No cookies are used; credentials stay off so a "*" origin list can never leak them
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "X-API-Key", "X-ClipperX-Client", "Content-Type"],
+    expose_headers=["X-ClipperX-Layout", "X-ClipperX-QA"],
 )
 
-GEMINI_CLIP_DETECTION_PROMPT = """Analyze the attached long-form video track. Identify 3 to 10 high-engagement, standalone segments that meet the following criteria:
-1. Duration: Strictly between 30 and 60 seconds per clip.
-2. Hook (0–5 seconds): Starts with a strong statement, surprising fact, controversial opinion, or emotional reaction.
-3. Standalone Context: The clip must tell a complete story or deliver a clear value point without requiring context from the rest of the full video.
-4. Clean Cut Boundaries: Ensure start and end timestamps align with sentence pauses (do not cut mid-word).
-5. Word-Level Timestamps: Break each caption phrase into word-level timing offsets ("word", "start_time", "end_time" in seconds relative to clip start).
+GEMINI_CLIP_DETECTION_PROMPT = """Watch the attached long video. It is {content_guidance}
 
-Return ONLY a raw JSON array matching this format:
+Find up to {max_clips} standalone segments that work as vertical short clips:
+1. Duration: between {min_seconds:g} and {max_seconds:g} seconds per clip.
+2. Hook: the first seconds open with a strong statement, surprising fact, opinion or reaction.
+3. Standalone: a viewer who has not seen the rest understands it; no unexplained references.
+4. Structure: opening, development and payoff. End on a finished thought, never before the conclusion.
+5. Boundaries: start and end at sentence pauses, never mid-word.
+6. Word timings: break each caption line into words ("word", "start_time", "end_time" in seconds from the clip start).
+
+Score every clip 0-10 on: hook, emotion, curiosity, standalone, payoff, shareability, visual, ending.
+Be strict: 5 is average, 8 or more is rare. confidence: 0-1, how sure you are the clip works alone.
+Also write: title (max 8 words), hook_line (on-screen text, max 8 words, not copied from the speech),
+description (1-2 sentences), hashtags (3-5), explanation (why it works or what is weak).
+
+Return ONLY a raw JSON array in this format:
 [
-  {
+  {{
     "clip_id": 1,
-    "title": "Catchy Hook Title",
+    "title": "Catchy title",
     "start_time": "00:04:12.500",
-    "end_time": "00:04:58.200",
-    "duration_seconds": 45.7,
-    "virality_score": 92,
-    "hook_transcript": "First 5 seconds of spoken text",
-    "reasoning": "Why this moment is highly engaging",
+    "end_time": "00:04:48.200",
+    "duration_seconds": 35.7,
+    "scores": {{"hook": 7, "emotion": 6, "curiosity": 7, "standalone": 8, "payoff": 7, "shareability": 6, "visual": 6, "ending": 8}},
+    "confidence": 0.7,
+    "hook_transcript": "First sentence spoken",
+    "hook_line": "On-screen hook",
+    "description": "Post text",
+    "hashtags": ["#example"],
+    "explanation": "Why this moment works",
     "transcript_lines": [
-      {
+      {{
         "start_offset": 0.0,
         "end_offset": 3.2,
         "text": "Spoken caption line",
         "words": [
-          {"word": "Spoken", "start_time": 0.0, "end_time": 0.55},
-          {"word": "caption", "start_time": 0.55, "end_time": 1.15},
-          {"word": "line", "start_time": 1.15, "end_time": 1.60}
+          {{"word": "Spoken", "start_time": 0.0, "end_time": 0.55}},
+          {{"word": "caption", "start_time": 0.55, "end_time": 1.15}},
+          {{"word": "line", "start_time": 1.15, "end_time": 1.60}}
         ]
-      }
+      }}
     ]
-  }
+  }}
 ]
 """
 
 # Uploaded source videos are kept here so /api/render can reuse them by id
-UPLOAD_DIR = Path(tempfile.gettempdir()) / "clipperx_uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = config.UPLOAD_DIR
+storage.ensure_dirs()
 VIDEO_ID_PATTERN = re.compile(r"^[0-9a-f]{32}\.(mp4|mov|webm|mkv)$")
 
 # Link imports: vidgrab downloads here, then /api/downloads/{id}/import moves the file
@@ -89,7 +131,7 @@ downloads = DownloadManager(
     connections=8,
     max_height=1080,
     media_only=True,
-    max_bytes=int(os.environ.get("MAX_DOWNLOAD_MB", "4096")) * 1024 * 1024,
+    max_bytes=config.MAX_DOWNLOAD_MB * 1024 * 1024,
 )
 
 
@@ -102,14 +144,62 @@ MAX_CLIPS_LIMIT = 40
 WORD_TIMING_CLIP_LIMIT = 12
 
 
+GAMEPLAY_CLIP_DETECTION_PROMPT = """You are watching a raw video game recording with no commentary and no cutscenes. Find the best standalone moments to post as short vertical clips. Judge them by what happens on screen and by the game audio (gunfire, crashes, sirens, explosions, music swells).
+
+Good moments: police chases and escapes, crashes and wrecks, shootouts, stunts and big jumps, explosions, near misses and close calls, wanted-level escalation, funny physics, glitches or fails, and anything surprising or satisfying to watch.
+Skip: menus, loading screens, map screens, pause screens, and quiet driving or walking where nothing happens.
+
+Rules:
+1. Duration: between {min_seconds:g} and {max_seconds:g} seconds per clip.
+2. Hook: start 1 to 3 seconds before the action begins, so the payoff lands in the first few seconds of the clip.
+3. Ending: end shortly after the payoff settles (the crash stops, the chase is lost, the fight is over), not in the middle of the action.
+4. Identify up to {max_clips} clips. Clips must not overlap. Fewer, stronger clips beat filler.
+5. virality_score: how likely a viewer is to watch to the end and share it.
+
+Return ONLY a raw JSON array in this format:
+[
+  {{
+    "clip_id": 1,
+    "title": "Short punchy title, max 8 words",
+    "start_time": "00:04:12.500",
+    "end_time": "00:04:41.000",
+    "duration_seconds": 28.5,
+    "virality_score": 88,
+    "hook_transcript": "",
+    "reasoning": "What happens in the clip, in one or two sentences"
+  }}
+]
+Leave "hook_transcript" as an empty string and do not include "transcript_lines": there is no speech to caption.
+"""
+
+# Gemini sees ~1 frame per second, so its gameplay timestamps are only that precise
+GAMEPLAY_PAD_SECONDS = 1.0
+
+
 def build_clip_prompt(
-    max_clips: int, word_timing: bool, title: str, duration: Optional[float]
+    max_clips: int,
+    word_timing: bool,
+    title: str,
+    duration: Optional[float],
+    content_type: str = "podcast",
+    min_seconds: float = 18,
+    max_seconds: float = 45,
 ) -> str:
-    prompt = GEMINI_CLIP_DETECTION_PROMPT.replace(
-        "Identify 3 to 10 high-engagement",
-        f"Identify as many qualifying high-engagement (up to {max_clips})"
-        if max_clips > 10
-        else f"Identify up to {max_clips} high-engagement",
+    if content_type == "gameplay":
+        prompt = GAMEPLAY_CLIP_DETECTION_PROMPT.format(
+            min_seconds=min_seconds, max_seconds=max_seconds, max_clips=max_clips
+        )
+        prompt += f"\n\nVideo Title: {title}\n"
+        if duration:
+            prompt += (
+                f"Total Duration: {duration:.1f} seconds "
+                f"(all timestamps must fall between 00:00:00.000 and {seconds_to_timestamp(duration)}).\n"
+            )
+        return prompt + "Spread clips across the whole video. Order them from highest to lowest virality_score."
+
+    prompt = GEMINI_CLIP_DETECTION_PROMPT.format(
+        content_guidance=editorial.CONTENT_GUIDANCE.get(content_type, editorial.CONTENT_GUIDANCE["podcast"]),
+        max_clips=max_clips, min_seconds=min_seconds, max_seconds=max_seconds,
     )
     if not word_timing:
         prompt += (
@@ -121,16 +211,18 @@ def build_clip_prompt(
         prompt += (
             f"Total Duration: {duration:.1f} seconds "
             f"(all timestamps must fall between 00:00:00.000 and {seconds_to_timestamp(duration)}).\n"
-            "If the video is shorter than 30 seconds, return one clip covering the whole video.\n"
+            f"If the video is shorter than {min_seconds:g} seconds, return one clip covering the whole video.\n"
         )
-    prompt += (
-        "Clips must not overlap each other. Spread them across the whole video.\n"
-        "Order clips from highest to lowest virality_score."
-    )
+    prompt += "Clips must not overlap each other. Spread them across the whole video."
     return prompt
 
 
-def generate_clips(client: genai.Client, model_name: str, contents: list) -> List[dict]:
+def generate_clips(
+    client: genai.Client,
+    model_name: str,
+    contents: list,
+    media_resolution: Optional[types.MediaResolution] = None,
+) -> List[dict]:
     # Overload (500/503) is usually transient; back off and retry. 429 is not retried:
     # on the free tier it is often a daily quota that only resets hours later.
     try:
@@ -143,6 +235,7 @@ def generate_clips(client: genai.Client, model_name: str, contents: list) -> Lis
                         response_mime_type="application/json",
                         temperature=0.2,
                         max_output_tokens=65536,
+                        media_resolution=media_resolution,
                     ),
                 )
                 break
@@ -154,10 +247,9 @@ def generate_clips(client: genai.Client, model_name: str, contents: list) -> Lis
         raise HTTPException(status_code=502, detail=f"Gemini error ({model_name}): {exc.message}")
 
     try:
-        raw = json.loads(response.text or "[]")
-        clips = [ViralClipCandidate(**item).model_dump() for item in raw]
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini returned malformed clips: {exc}")
+        clips = candidates.parse_gemini_clips(response.text or "")
+    except candidates.MalformedResponse as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini ({model_name}) sent back no usable clips: {exc}")
 
     clips.sort(key=lambda c: c["virality_score"], reverse=True)
     for i, clip in enumerate(clips, start=1):
@@ -165,16 +257,56 @@ def generate_clips(client: genai.Client, model_name: str, contents: list) -> Lis
     return clips
 
 
+# The Gemini Files API rejects files over 2 GB; leave headroom
+GEMINI_MAX_UPLOAD_BYTES = 1_900 * 1024 * 1024
+# At default resolution an hour of video is ~1M tokens (the whole context window);
+# low resolution cuts that to roughly a third
+GEMINI_LOW_RES_AFTER_SECONDS = 20 * 60
+
+
+def make_gemini_proxy(source: Path) -> Path:
+    """
+    Small analysis-only copy for Gemini: 360p at 1 fps (Gemini samples 1 fps anyway) with
+    mono audio. Timing is unchanged, so clip timestamps still match the original file.
+    Only keyframes are decoded, which makes this fast even for hour-long 4K sources.
+    """
+    proxy = source.with_name(f"{source.stem}.gemini.mp4")
+    if proxy.exists() and proxy.stat().st_size > 0:
+        return proxy
+    run_ffmpeg([
+        "ffmpeg", "-y", "-skip_frame", "nokey", "-i", str(source),
+        "-vf", "fps=1,scale=-2:360",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+        "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+        "-movflags", "+faststart", str(proxy),
+    ])
+    return proxy
+
+
+def pad_gameplay_clips(clips: List[dict], duration: Optional[float]) -> List[dict]:
+    """Widens each clip by GAMEPLAY_PAD_SECONDS on both sides, inside the video."""
+    for clip in clips:
+        start = edits.parse_seconds(clip["start_time"])
+        end = edits.parse_seconds(clip["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        start = max(0.0, start - GAMEPLAY_PAD_SECONDS)
+        end = end + GAMEPLAY_PAD_SECONDS
+        if duration:
+            end = min(duration, end)
+        clip["start_time"] = seconds_to_timestamp(start)
+        clip["end_time"] = seconds_to_timestamp(end)
+        clip["duration_seconds"] = round(end - start, 3)
+        clip["transcript_lines"] = []
+    return clips
+
+
 def store_upload(video: UploadFile) -> tuple:
-    """Saves an uploaded video under UPLOAD_DIR; returns (video_id, path)."""
-    suffix = Path(video.filename or "").suffix.lower().lstrip(".")
-    if suffix not in ("mp4", "mov", "webm", "mkv"):
-        suffix = "mp4"
-    video_id = f"{uuid.uuid4().hex}.{suffix}"
-    stored_path = UPLOAD_DIR / video_id
-    with stored_path.open("wb") as f:
-        shutil.copyfileobj(video.file, f)
-    return video_id, stored_path
+    """Saves an uploaded video under UPLOAD_DIR (size-limited, checked); returns (video_id, path)."""
+    try:
+        return storage.store_video(video.file, video.filename or "")
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
 
 
 def resolve_source(video: Optional[UploadFile], video_id: Optional[str]) -> tuple:
@@ -184,31 +316,60 @@ def resolve_source(video: Optional[UploadFile], video_id: Optional[str]) -> tupl
         return new_id, path, video.filename or "Uploaded video"
     if video_id:
         if not VIDEO_ID_PATTERN.match(video_id) or not (UPLOAD_DIR / video_id).exists():
-            raise HTTPException(status_code=404, detail="Unknown video_id; import the video again.")
+            raise HTTPException(
+                status_code=404,
+                detail="This video is no longer on the server (files are removed after a while). Add it again.",
+            )
+        storage.touch(UPLOAD_DIR / video_id)
         return video_id, UPLOAD_DIR / video_id, video_id
     raise HTTPException(status_code=400, detail="Provide either `video` or `video_id`.")
 
 
 def resolve_model(requested: Optional[str]) -> str:
-    """GEMINI_MODEL env var overrides whatever model the UI requests."""
-    return os.environ.get("GEMINI_MODEL") or requested or "gemini-flash-latest"
+    """The model the user chose; GEMINI_MODEL is only the default when they chose none."""
+    return (requested or "").strip() or os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
 
 
 def run_ffmpeg(cmd: List[str], cwd: Optional[Path] = None) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+    """Runs FFmpeg; failures become a 500 with the useful tail of FFmpeg's own message."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, errors="replace")
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="FFmpeg isn't installed on the server (or not on PATH).")
     if proc.returncode != 0:
+        lines = [l for l in proc.stderr.strip().splitlines() if l.strip()]
+        # The last lines say what went wrong; the banner and stream dump before them don't
+        log.warning("ffmpeg failed code=%s tail=%s", proc.returncode, " | ".join(lines[-3:])[:500])
         raise HTTPException(
             status_code=500,
-            detail=f"FFmpeg failed: {proc.stderr.strip()[-1500:]}",
+            detail="FFmpeg failed: " + "\n".join(lines[-8:])[-1500:],
         )
 
 
+def probe_rotation(stream: dict) -> int:
+    """Display rotation in degrees (0, 90, 180, 270) from a display matrix or a rotate tag."""
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                return int(round(float(side["rotation"]))) % 360
+            except (TypeError, ValueError):
+                pass
+    try:
+        return int((stream.get("tags") or {}).get("rotate", 0)) % 360
+    except (TypeError, ValueError):
+        return 0
+
+
 def probe_video_stream(path: Path) -> tuple:
-    """Returns (width, height, fps_expr) of the first video stream."""
+    """
+    Returns (width, height, fps_expr) of the first video stream as it is DISPLAYED: phone
+    footage stored 1920x1080 with a 90/270 degree rotation tag is reported as 1080x1920.
+    FFmpeg rotates frames on decode, so every crop/fit calculation must use these sizes.
+    """
     proc = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,r_frame_rate",
+            "-show_entries", "stream=width,height,r_frame_rate:stream_side_data=rotation:stream_tags=rotate",
             "-of", "json",
             str(path),
         ],
@@ -218,9 +379,12 @@ def probe_video_stream(path: Path) -> tuple:
     try:
         stream = json.loads(proc.stdout)["streams"][0]
         fps = stream.get("r_frame_rate") or "30"
-        return int(stream["width"]), int(stream["height"]), fps
-    except (ValueError, KeyError, IndexError):
+        width, height = int(stream["width"]), int(stream["height"])
+    except (ValueError, KeyError, IndexError, TypeError):
         return 1920, 1080, "30"
+    if probe_rotation(stream) in (90, 270):
+        width, height = height, width
+    return width, height, fps
 
 
 def probe_duration_seconds(path: Path) -> float:
@@ -261,26 +425,6 @@ class TranscriptLineModel(BaseModel):
     words: Optional[List[WordTimingModel]] = None
 
 
-class ViralClipCandidate(BaseModel):
-    clip_id: int
-    title: str
-    start_time: str
-    end_time: str
-    duration_seconds: float
-    virality_score: int = Field(ge=0, le=100)
-    hook_transcript: str
-    reasoning: str
-    transcript_lines: Optional[List[TranscriptLineModel]] = None
-
-
-class AnalyzeRequest(BaseModel):
-    videoTitle: Optional[str] = "Long-Form Studio Session"
-    videoDurationSeconds: Optional[float] = 1800.0
-    youtubeUrl: Optional[str] = ""
-    transcriptContext: Optional[str] = ""
-    selectedModel: Optional[str] = "gemini-flash-latest"
-
-
 NUMBER_PATTERN = re.compile(r"[\d$%€£]")
 PRESET_ACTIVE_COLORS = {"Hormozi Pop": "#FFFF00", "Cyber Neon": "#00FFFF", "Red Highlight": "#FF0000"}
 # Bundled (open licence) so captions look the same in Docker and the desktop app
@@ -316,7 +460,7 @@ class CaptionStyle(BaseModel):
     highlight_color: str = "#3DDC84"  # numbers, money, names and brands
     outline_color: str = "#000000"
     uppercase: bool = True
-    words_per_line: int = Field(0, ge=0, le=12)  # 0 keeps the transcript's lines (up to 6 words)
+    words_per_line: int = Field(0, ge=0, le=12)  # 0 = edits.DEFAULT_WORDS_PER_LINE (2-4, balanced)
     animation: str = "karaoke"  # karaoke | pop | none
     position: str = "lower"  # bottom | lower | middle | top
     y: Optional[float] = Field(None, ge=3, le=95)  # custom height, % of the video area from the bottom
@@ -503,11 +647,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 )
             continue
         tokens = []
-        for w in words:
+        # Karaoke: each word's highlight starts at its spoken time. Durations come from
+        # cumulative centiseconds since the line start, so gaps between words are included
+        # and rounding never drifts; a leading gap becomes an empty syllable.
+        marks = [round((w["start_time"] - start) * 100) for w in words]
+        marks.append(max(marks[-1] + 1, round((words[-1]["end_time"] - start) * 100)))
+        for i, w in enumerate(words):
             word = colored(w["word"], key_c, primary) if _is_keyword(w["word"], terms) else show(w["word"])
             if style.animation == "karaoke":
-                dur_cs = max(5, int(round((w["end_time"] - w["start_time"]) * 100)))
-                word = f"{{\\k{dur_cs}}}{word}"
+                lead = f"{{\\k{marks[0]}}}" if i == 0 and marks[0] > 0 else ""
+                word = f"{lead}{{\\k{max(1, marks[i + 1] - marks[i])}}}{word}"
             tokens.append(word)
         events.append(
             f"Dialogue: 0,{fmt_ass_time(start)},{fmt_ass_time(end)},Default,,0,0,0,,{' '.join(tokens)}"
@@ -531,25 +680,21 @@ async def health_check():
     }
 
 
-@app.get("/api/analyze")
-async def analyze_status():
-    return {
-        "apiKeyConfigured": bool(os.environ.get("GEMINI_API_KEY")),
-        "service": "clipperx-fastapi-worker",
-    }
-
-
 @app.post("/api/analyze-video")
 def analyze_uploaded_video(
     video: Optional[UploadFile] = File(None),
     video_id: Optional[str] = Form(None),
-    selectedModel: str = Form("gemini-flash-latest"),
+    selectedModel: str = Form(""),
     max_clips: int = Form(10),
+    content_type: str = Form("podcast"),  # "gameplay": no speech, pick on-screen events
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
 ):
     """
     Uploads the real video to the Gemini Files API, detects viral clips with word-level
     timing, and keeps a local copy so /api/render can cut it by `video_id`.
     """
+    gameplay = content_type == "gameplay"
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -563,38 +708,104 @@ def analyze_uploaded_video(
     model_name = resolve_model(selectedModel)
     max_clips = max(1, min(MAX_CLIPS_LIMIT, max_clips))
 
-    mime_type = (video.content_type if video else None) or (
-        mimetypes.guess_type(stored_path.name)[0] or "video/mp4"
-    )
-    gemini_file = client.files.upload(file=str(stored_path), config={"mime_type": mime_type})
+    long_video = bool(duration and duration > GEMINI_LOW_RES_AFTER_SECONDS)
+    upload_path = stored_path
+    if long_video or stored_path.stat().st_size > GEMINI_MAX_UPLOAD_BYTES:
+        upload_path = make_gemini_proxy(stored_path)
+        if upload_path.stat().st_size > GEMINI_MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="This video is too large for Gemini even after compressing. "
+                "Use the Transcript engine instead.",
+            )
+        mime_type = "video/mp4"
+    else:
+        mime_type = (video.content_type if video else None) or (
+            mimetypes.guess_type(stored_path.name)[0] or "video/mp4"
+        )
+
+    jobs.report("upload", None, "Sending the video to Gemini")
     try:
-        deadline = time.time() + 600
+        gemini_file = client.files.upload(file=str(upload_path), config={"mime_type": mime_type})
+    except genai_errors.APIError as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini upload failed: {exc.message}")
+    try:
+        deadline = time.time() + 900
         while gemini_file.state and gemini_file.state.name == "PROCESSING":
             if time.time() > deadline:
                 raise HTTPException(status_code=504, detail="Gemini file processing timed out.")
+            jobs.report("upload", None, "Gemini is processing the video")
             time.sleep(3)
-            gemini_file = client.files.get(name=gemini_file.name)
+            try:
+                gemini_file = client.files.get(name=gemini_file.name)
+            except genai_errors.APIError as exc:
+                raise HTTPException(status_code=502, detail=f"Gemini error: {exc.message}")
         if gemini_file.state and gemini_file.state.name == "FAILED":
             raise HTTPException(status_code=502, detail="Gemini could not process this video.")
 
+        jobs.report("rank", None, "Gemini is watching the video and choosing moments")
         prompt = build_clip_prompt(
             max_clips=max_clips,
             word_timing=max_clips <= WORD_TIMING_CLIP_LIMIT,
             title=source_name,
             duration=duration,
+            content_type=content_type,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
         )
-        clips = generate_clips(client, model_name, [gemini_file, prompt])
+        clips = generate_clips(
+            client,
+            model_name,
+            [gemini_file, prompt],
+            media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW if long_video else None,
+        )
+        if gameplay:
+            clips = pad_gameplay_clips(clips, duration)
     finally:
         try:
             client.files.delete(name=gemini_file.name)
         except Exception:
             pass
+        if upload_path != stored_path:
+            upload_path.unlink(missing_ok=True)
 
     return {
         "clips": clips,
         "model": model_name,
         "video_id": video_id,
         "duration_seconds": duration,
+    }
+
+
+@app.post("/api/analyze-gameplay")
+def analyze_gameplay(
+    video: Optional[UploadFile] = File(None),
+    video_id: Optional[str] = Form(None),
+    max_clips: int = Form(10),
+    min_seconds: float = Form(15),
+    max_seconds: float = Form(60),
+):
+    """
+    Gameplay with no speech: finds action from loudness and motion spikes locally, then a
+    free OpenRouter vision model (if a key is set) ranks and titles the candidates.
+    """
+    max_clips = max(1, min(MAX_CLIPS_LIMIT, max_clips))
+    min_seconds = min(max(min_seconds, 5.0), 170.0)
+    max_seconds = min(max(max_seconds, min_seconds + 5), 180.0)
+    video_id, stored_path, _ = resolve_source(video, video_id)
+    duration = probe_duration_seconds(stored_path)
+    started = time.time()
+    try:
+        result = gameplay_highlights.analyze(
+            stored_path, duration, max_clips, min_seconds, max_seconds
+        )
+    except gameplay_highlights.GameplayError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {
+        **result,
+        "video_id": video_id,
+        "duration_seconds": duration,
+        "timings": {"analyze_seconds": round(time.time() - started, 1)},
     }
 
 
@@ -605,8 +816,9 @@ def analyze_with_transcript(
     llm_model: str = Form(transcript_pipeline.DEFAULT_OPENROUTER_MODEL),
     max_clips: int = Form(10),
     vocabulary: str = Form(""),  # names/terms, comma separated: guests, brands, shows
-    min_seconds: float = Form(15),  # the campaign's clip length rules
-    max_seconds: float = Form(90),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),  # the campaign's clip length rules
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
+    content_type: str = Form("podcast"),
 ):
     """
     Transcribes the upload locally with Whisper, then lets an OpenRouter text model pick
@@ -634,13 +846,17 @@ def analyze_with_transcript(
         transcribe_seconds = time.time() - started
         if not segments:
             raise HTTPException(status_code=422, detail="No speech was found in this video.")
+        jobs.report("rank", None, "Choosing the strongest moments")
         started = time.time()
+        notes: List[str] = []
         candidates, llm_model = transcript_pipeline.pick_clips(
-            segments, max_clips, llm_model, min_seconds, max_seconds
+            segments, max_clips, llm_model, min_seconds, max_seconds,
+            content_type=content_type, notes=notes,
         )
         select_seconds = time.time() - started
+        jobs.report("build", None, "Snapping clips to whole sentences")
         clips = transcript_pipeline.build_clips(
-            candidates, segments, duration, min_seconds, max_seconds
+            candidates, segments, duration, min_seconds, max_seconds, max_count=max_clips
         )
     except transcript_pipeline.PipelineError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -652,6 +868,8 @@ def analyze_with_transcript(
     return {
         "clips": clips,
         "model": llm_model,
+        "warnings": notes,
+        "score_weights": editorial.load_weights(),
         "video_id": video_id,
         "duration_seconds": duration,
         "timings": {
@@ -710,6 +928,90 @@ def clips_from_timestamps(
     }
 
 
+# --- Uploads and background analysis jobs -------------------------------------------------
+
+@app.post("/api/uploads")
+def upload_video(video: UploadFile = File(...)):
+    """Stores a source video (size-limited and checked) so jobs and renders can use its id."""
+    video_id, path, name = resolve_source(video, None)
+    return {"video_id": video_id, "name": name, "duration_seconds": probe_duration_seconds(path)}
+
+
+ANALYSIS_ENGINES = ("transcript", "timestamps", "gameplay", "gemini")
+
+
+def _job_error(exc: Exception) -> tuple:
+    if isinstance(exc, HTTPException):
+        return exc.status_code, str(exc.detail)
+    if isinstance(exc, transcript_pipeline.PipelineError):
+        return 502, str(exc)
+    if isinstance(exc, gameplay_highlights.GameplayError):
+        return 422, str(exc)
+    log.exception("unexpected job error", exc_info=exc)
+    return 500, f"Something went wrong on the server: {type(exc).__name__}: {exc}"[:400]
+
+
+@app.post("/api/jobs/analyze")
+def start_analysis_job(
+    request: Request,
+    video_id: str = Form(...),
+    engine: str = Form("transcript"),  # transcript | timestamps | gameplay | gemini
+    max_clips: int = Form(10),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
+    llm_model: str = Form(""),
+    vocabulary: str = Form(""),
+    timestamps: str = Form(""),
+    selectedModel: str = Form(""),
+    content_type: str = Form("podcast"),
+):
+    """
+    Starts clip analysis of an uploaded/imported video in the background and returns its job
+    id at once. Poll GET /api/jobs/{job_id}; the finished job's `result` is the same object the
+    matching /api/analyze-* endpoint returns.
+    """
+    if engine not in ANALYSIS_ENGINES:
+        raise HTTPException(status_code=400, detail=f"engine must be one of {', '.join(ANALYSIS_ENGINES)}.")
+    resolve_source(None, video_id)  # fail fast on an unknown/expired id
+    llm_model = llm_model or transcript_pipeline.DEFAULT_OPENROUTER_MODEL
+
+    def work():
+        if engine == "timestamps":
+            return clips_from_timestamps(video=None, video_id=video_id, timestamps=timestamps, vocabulary=vocabulary)
+        if engine == "gameplay":
+            return analyze_gameplay(video=None, video_id=video_id, max_clips=max_clips,
+                                    min_seconds=min_seconds, max_seconds=max_seconds)
+        if engine == "gemini":
+            return analyze_uploaded_video(video=None, video_id=video_id, selectedModel=selectedModel,
+                                          max_clips=max_clips, content_type=content_type,
+                                          min_seconds=min_seconds, max_seconds=max_seconds)
+        return analyze_with_transcript(video=None, video_id=video_id, llm_model=llm_model,
+                                       max_clips=max_clips, vocabulary=vocabulary,
+                                       min_seconds=min_seconds, max_seconds=max_seconds,
+                                       content_type=content_type)
+
+    dedupe = json.dumps([video_id, engine, max_clips, min_seconds, max_seconds, llm_model, vocabulary,
+                         timestamps, selectedModel, content_type])
+    job = jobs.manager.submit("analyze", owner_of(request), dedupe, work, _job_error)
+    return job.public()
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, request: Request):
+    job = jobs.manager.get(job_id, owner_of(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job (finished jobs are kept for an hour).")
+    return job.public()
+
+
+@app.delete("/api/jobs/{job_id}")
+def cancel_job(job_id: str, request: Request):
+    job = jobs.manager.cancel(job_id, owner_of(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job.")
+    return job.public()
+
+
 @app.post("/api/downloads/{job_id}/import")
 def import_download(job_id: str):
     """Turns a finished link download into a stored video usable by analyze/render endpoints."""
@@ -743,8 +1045,11 @@ app.include_router(build_download_router(downloads), prefix="/api/downloads")
 @app.post("/api/analyze-url")
 def analyze_youtube_url(
     url: str = Form(...),
-    selectedModel: str = Form("gemini-flash-latest"),
+    selectedModel: str = Form(""),
     max_clips: int = Form(10),
+    content_type: str = Form("podcast"),
+    min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),
+    max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
 ):
     """
     Detects clips in a public YouTube video. Gemini fetches the video itself, so nothing is
@@ -767,43 +1072,15 @@ def analyze_youtube_url(
         word_timing=max_clips <= WORD_TIMING_CLIP_LIMIT,
         title=url.strip(),
         duration=None,
+        content_type=content_type,
+        min_seconds=min_seconds,
+        max_seconds=max_seconds,
     )
     video_part = types.Part(file_data=types.FileData(file_uri=url.strip()))
     clips = generate_clips(client, model_name, [video_part, prompt])
+    if content_type == "gameplay":
+        clips = pad_gameplay_clips(clips, None)
     return {"clips": clips, "model": model_name, "video_id": None}
-
-
-@app.post("/api/analyze")
-async def analyze_video(payload: AnalyzeRequest):
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="GEMINI_API_KEY environment variable is not configured.",
-        )
-
-    client = genai.Client(api_key=api_key)
-    model_name = resolve_model(payload.selectedModel)
-
-    prompt = (
-        f"{GEMINI_CLIP_DETECTION_PROMPT}\n\n"
-        f"Video Title: {payload.videoTitle}\n"
-        f"Total Duration Seconds: {payload.videoDurationSeconds}\n"
-        f"Source Context: {payload.transcriptContext or payload.youtubeUrl or 'Studio podcast analysis'}\n"
-    )
-
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.2,
-        ),
-    )
-
-    raw_text = response.text or "[]"
-    clips = json.loads(raw_text)
-    return JSONResponse(content={"clips": clips, "model": model_name})
 
 
 # Output canvases per aspect ratio
@@ -907,9 +1184,26 @@ def fps_value(fps_expr: str) -> float:
 
 # --- Saved campaign files (music, intros, outros) and campaign presets --------------------
 
-_data_home = Path(os.environ.get("HF_HOME") or tempfile.gettempdir())
-ASSET_DIR = Path(os.environ.get("CLIPPERX_ASSETS_DIR") or _data_home / "clipperx_assets")
-PRESETS_FILE = Path(os.environ.get("CLIPPERX_PRESETS_FILE") or _data_home / "clipperx_presets.json")
+ASSET_DIR = config.ASSET_DIR
+CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def owner_of(request: Request) -> str:
+    """
+    Whose presets/jobs these are: the browser's random client id (X-ClipperX-Client, kept in
+    its local storage) or, without one, the caller's key/IP. The desktop app has one user.
+    """
+    client = request.headers.get("x-clipperx-client", "")
+    if CLIENT_ID_PATTERN.match(client):
+        return "client:" + client
+    return security.client_identity(request)
+
+
+def presets_path(request: Request) -> Path:
+    if config.PRESETS_FILE:  # desktop: one user, one file
+        return Path(config.PRESETS_FILE)
+    digest = hashlib.sha256(owner_of(request).encode()).hexdigest()[:32]
+    return config.PRESETS_DIR / f"{digest}.json"
 AUDIO_TYPES = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac")
 ASSET_ID_PATTERN = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{2,5}$")
 MAX_ASSET_BYTES = 500 * 1024 * 1024
@@ -949,6 +1243,7 @@ def asset_path(asset_id: str, kinds: tuple, label: str) -> Optional[Path]:
     path = ASSET_DIR / asset_id
     if not ASSET_ID_PATTERN.match(asset_id) or not path.exists():
         raise HTTPException(status_code=404, detail=f"The {label} file is missing; add it again.")
+    storage.touch(path)
     if path.suffix not in kinds:
         raise HTTPException(status_code=400, detail=f"The {label} must be a {'video' if kinds == BROLL_VIDEO_TYPES else 'audio'} file.")
     return path
@@ -963,9 +1258,9 @@ def get_asset(asset_id: str):
 
 
 @app.get("/api/presets")
-def list_presets():
+def list_presets(request: Request):
     try:
-        return json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        return json.loads(presets_path(request).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"presets": []}
 
@@ -981,10 +1276,11 @@ async def save_presets(request: Request):
         assert isinstance(data.get("presets"), list)
     except (ValueError, AssertionError, AttributeError):
         raise HTTPException(status_code=400, detail='Send {"presets": [...]}.')
-    PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PRESETS_FILE.with_suffix(".tmp")
+    target = presets_path(request)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(PRESETS_FILE)
+    tmp.replace(target)
     return {"saved": len(data["presets"])}
 
 
@@ -1137,8 +1433,11 @@ def render_vertical_short(
         input_path = UPLOAD_DIR / video_id
     elif video is not None:
         input_path = workdir / "input.mp4"
-        with input_path.open("wb") as f:
-            shutil.copyfileobj(video.file, f)
+        try:
+            storage.copy_limited(video.file, input_path, config.MAX_UPLOAD_MB * 1024 * 1024, "This video")
+        except storage.StorageError as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(status_code=exc.status, detail=str(exc))
     else:
         raise HTTPException(status_code=400, detail="Provide either `video` or `video_id`.")
 
@@ -1181,7 +1480,10 @@ def render_vertical_short(
         hits = set(bleeps)
         words = [{**w, "word": edits.mask_word(w["word"])} if (w["start_time"], w["end_time"]) in hits else w
                  for w in words]
-    punches = edits.punch_moments(words, lambda word: _is_keyword(word, terms)) if punch_zoom else []
+    # Zooms only where something is said that deserves one (numbers, names, highlighted terms),
+    # never on a timer: a zoom with no reason reads as a glitch
+    punches = (edits.punch_moments(words, lambda word: _is_keyword(word, terms))
+               if punch_zoom or dynamic_zoom else [])
     keep = edits.speech_intervals(words, length, max(0.3, silence_gap)) if cut_silences else [(0.0, length)]
     if segments_json.strip():
         try:
@@ -1194,7 +1496,8 @@ def render_vertical_short(
         keep = edits.intersect(keep, [p for p in parts if p[1] - p[0] > 0.05]) or [(0.0, length)]
     tmap = edits.TimeMap(keep, speed)
     duration = tmap.duration
-    caption_lines = edits.group_lines(edits.remap_words(words, tmap), style.words_per_line or 6)
+    caption_lines = edits.group_lines(edits.remap_words(words, tmap),
+                                      style.words_per_line or edits.DEFAULT_WORDS_PER_LINE)
 
     # Banner: full canvas width, at most 30% of the height; the video gets what's left
     BH = 0
@@ -1217,12 +1520,7 @@ def render_vertical_short(
         layout = "speaker"
     else:
         fg_w, fg_h = fit_inside(src_w, src_h, AW, AH)
-        if dynamic_zoom and not punches:
-            # zoompan needs explicit size and fps, or it distorts and drifts out of audio sync
-            fg = (f"scale={fg_w}:{fg_h},zoompan=z='if(mod(floor(time/4.5),2),1.12,1.0)':d=1"
-                  f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={fg_w}x{fg_h}:fps={src_fps}")
-        else:
-            fg = f"scale={fg_w}:{fg_h}"
+        fg = f"scale={fg_w}:{fg_h}"
         next_input = 1
         if banner_behind:
             # The campaign's banner behind the video: a darkened, blurred copy fills the frame
@@ -1407,11 +1705,25 @@ def render_vertical_short(
             audio_filters.append(f"[music]atrim=0:{duration:.3f}[mixed]")
         audio = "mixed"
 
-    audio_map = ["-map", f"[{audio}]"] if audio_filters else ["-map", "0:a?"]
+    if audio:
+        # Finish: -14 LUFS / -1.5 dBTP like the platforms play shorts, and short fades so the
+        # first and last samples don't click. loudnorm works at 192 kHz, so resample back.
+        fade_out = max(0.0, duration - 0.15)
+        audio_filters.append(
+            f"[{audio}]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+            f"afade=t=in:d=0.03,afade=t=out:st={fade_out:.3f}:d=0.15[finished]"
+        )
+        audio = "finished"
+
+    # Constant frame rate from the first filter on: phone footage is often variable frame
+    # rate, and frame-counting steps (silence cuts) would drift out of sync with the audio
+    filters = [f"[0:v]fps={src_fps}[src]"] + [f.replace("[0:v]", "[src]") for f in filters]
+    audio_map = ["-map", f"[{audio}]"] if audio else []
     render_cmd = [
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filters + audio_filters),
         "-map", f"[{canvas}]", *audio_map,
+        "-fps_mode", "cfr", "-r", src_fps,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.3f}", "-shortest", "-movflags", "+faststart",
         str(final_path),
@@ -1419,17 +1731,19 @@ def render_vertical_short(
     run_ffmpeg(render_cmd, cwd=workdir)
     if intro_path or outro_path:
         final_path = add_intro_outro(final_path, intro_path, outro_path, workdir, W, H, fps)
+    qa = render_qa.check(final_path, (W, H), None if intro_path or outro_path else duration,
+                         expect_audio=bool(audio))
 
     output_dir = os.environ.get("CLIPPERX_OUTPUT_DIR")
     if save and output_dir:
         saved = save_to_output(final_path, Path(output_dir), filename or f"clipperx_short_{W}x{H}.mp4")
         shutil.rmtree(workdir, ignore_errors=True)
-        return {"saved_to": str(saved), "layout": layout}
+        return {"saved_to": str(saved), "layout": layout, "qa": qa}
 
     return FileResponse(
         path=str(final_path),
         media_type="video/mp4",
         filename=f"clipperx_short_{W}x{H}.mp4",
-        headers={"X-ClipperX-Layout": layout},
+        headers={"X-ClipperX-Layout": layout, "X-ClipperX-QA": json.dumps(qa, separators=(",", ":"))},
         background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
     )

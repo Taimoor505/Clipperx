@@ -28,7 +28,7 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import type { TranscriptLine, WordTiming } from './VerticalShortPlayer';
+import type { TranscriptLine, WordTiming } from '@/lib/clip';
 
 export interface TranscriptEditorProps {
   clipId?: number;
@@ -87,57 +87,9 @@ const KEYWORD_EMOJI_MAP: Record<string, string> = {
   dynamic: '⚡',
 };
 
-const DEFAULT_FALLBACK_LINES: TranscriptLine[] = [
-  {
-    start_offset: 0.0,
-    end_offset: 4.5,
-    text: 'Stop cutting viral video on fixed time intervals',
-    words: [
-      { word: 'Stop', start_time: 0.0, end_time: 0.5 },
-      { word: 'cutting', start_time: 0.5, end_time: 1.1 },
-      { word: 'viral', start_time: 1.1, end_time: 1.7 },
-      { word: 'video', start_time: 1.7, end_time: 2.3 },
-      { word: 'on', start_time: 2.3, end_time: 2.6 },
-      { word: 'fixed', start_time: 2.6, end_time: 3.1 },
-      { word: 'time', start_time: 3.1, end_time: 3.7 },
-      { word: 'intervals', start_time: 3.7, end_time: 4.5 },
-    ],
-  },
-  {
-    start_offset: 4.5,
-    end_offset: 9.2,
-    text: 'Wait for the natural sentence pause before punching in',
-    words: [
-      { word: 'Wait', start_time: 4.5, end_time: 5.0 },
-      { word: 'for', start_time: 5.0, end_time: 5.3 },
-      { word: 'the', start_time: 5.3, end_time: 5.6 },
-      { word: 'natural', start_time: 5.6, end_time: 6.3 },
-      { word: 'sentence', start_time: 6.3, end_time: 7.0 },
-      { word: 'pause', start_time: 7.0, end_time: 7.6 },
-      { word: 'before', start_time: 7.6, end_time: 8.2 },
-      { word: 'punching', start_time: 8.2, end_time: 8.8 },
-      { word: 'in', start_time: 8.8, end_time: 9.2 },
-    ],
-  },
-  {
-    start_offset: 9.2,
-    end_offset: 14.0,
-    text: 'That single 1.12x zoom resets viewer attention span',
-    words: [
-      { word: 'That', start_time: 9.2, end_time: 9.7 },
-      { word: 'single', start_time: 9.7, end_time: 10.3 },
-      { word: '1.12x', start_time: 10.3, end_time: 11.0 },
-      { word: 'zoom', start_time: 11.0, end_time: 11.6 },
-      { word: 'resets', start_time: 11.6, end_time: 12.3 },
-      { word: 'viewer', start_time: 12.3, end_time: 12.9 },
-      { word: 'attention', start_time: 12.9, end_time: 13.5 },
-      { word: 'span', start_time: 13.5, end_time: 14.0 },
-    ],
-  },
-];
-
 function normalizeLinesWithWords(lines: TranscriptLine[]): TranscriptLine[] {
-  const source = lines && lines.length > 0 ? lines : DEFAULT_FALLBACK_LINES;
+  // No transcript means no captions to edit; never invent lines that could get burned in
+  const source = lines ?? [];
   return source.map((line) => {
     const start = Number(line.start_offset.toFixed(2));
     const end = Number(Math.max(start + 0.4, line.end_offset).toFixed(2));
@@ -204,14 +156,6 @@ export default function TranscriptEditor({
     normalizeLinesWithWords(transcriptLines)
   );
 
-  // Sync when switching to a different clipId
-  useEffect(() => {
-    setLines(normalizeLinesWithWords(transcriptLines));
-    setActiveWordCoords(null);
-    setHoveredRange(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clipId]);
-
   // Active Word Popover State
   const [activeWordCoords, setActiveWordCoords] = useState<{
     lineIdx: number;
@@ -230,6 +174,16 @@ export default function TranscriptEditor({
     lineIdx: number;
     wordIdx?: number;
   } | null>(null);
+
+  // Switching to a different clip resets the editor (adjusting state during render, as React
+  // recommends, instead of an effect that renders twice)
+  const [syncedClipId, setSyncedClipId] = useState(clipId);
+  if (syncedClipId !== clipId) {
+    setSyncedClipId(clipId);
+    setLines(normalizeLinesWithWords(transcriptLines));
+    setActiveWordCoords(null);
+    setHoveredRange(null);
+  }
 
   // Action feedback badge state
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
@@ -825,6 +779,12 @@ export default function TranscriptEditor({
           SENTENCE ROWS, INTERACTIVE WORD CHIPS & INLINE POPOVER EDITOR
          ===================================================================== */}
       <CardContent className="pt-4 space-y-3.5">
+        {lines.length === 0 && (
+          <p className="text-sm text-ink-muted">
+            This clip has no transcript, so there are no captions to edit. Use the Transcript
+            engine to get word-timed captions.
+          </p>
+        )}
         {lines.map((line, lineIdx) => {
           const isLineHovered = hoveredRange?.lineIdx === lineIdx;
           const sentenceDuration = Math.max(

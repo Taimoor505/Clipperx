@@ -12,6 +12,9 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
+if (-not (Test-Path "vidgrab\pyproject.toml")) {
+    throw "The vidgrab submodule is missing. Run: git submodule update --init"
+}
 $python = "desktop\.venv\Scripts\python.exe"
 
 # 1. Frontend as static files (desktop\web)
@@ -48,6 +51,14 @@ open(r'$yunet', 'wb').write(data)
     --hidden-import app.reframe `
     --hidden-import app.edits `
     --hidden-import app.transcript_pipeline `
+    --hidden-import app.gameplay_highlights `
+    --hidden-import app.candidates `
+    --hidden-import app.config `
+    --hidden-import app.jobs `
+    --hidden-import app.security `
+    --hidden-import app.storage `
+    --hidden-import app.editorial `
+    --hidden-import app.render_qa `
     --collect-data faster_whisper `
     --collect-binaries ctranslate2 `
     --collect-binaries onnxruntime `

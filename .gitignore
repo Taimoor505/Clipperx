@@ -26,3 +26,6 @@ desktop/dist/
 public/__clipperx_test.mp4
 desktop/models/
 desktop/bin/
+
+# Test caches
+.pytest_cache/

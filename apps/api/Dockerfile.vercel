@@ -1,4 +1,6 @@
-# Use a lightweight Python base image
+# ClipperX API: FastAPI + FFmpeg + Whisper. Build from the repo root:
+#   git submodule update --init
+#   docker build --build-context vidgrab=vidgrab -f apps/api/Dockerfile.vercel -t clipperx-api apps/api
 FROM python:3.12-slim
 
 # Install system FFmpeg binary
@@ -29,9 +31,14 @@ open('/opt/models/face_detection_yunet_2023mar.onnx', 'wb').write(data)"
 
 # Whisper models download here on first use; mount a volume to keep them between runs
 ENV HF_HOME=/models
+# Uploads, campaign files, presets and transcripts. Mount a volume here: the container's
+# own filesystem is lost on redeploy. The janitor deletes old uploads (CLIPPERX_FILE_TTL_HOURS).
+ENV CLIPPERX_DATA_DIR=/data
+VOLUME ["/data", "/models"]
 
-# Copy application source code
-COPY . .
+# Copy application source code (tests are not needed at runtime)
+COPY app ./app
+COPY fonts ./fonts
 
-# Start the FastAPI server on default port 80
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "80"]
+# One worker process: jobs, rate limits and the janitor live in memory of that process
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "80", "--workers", "1"]
