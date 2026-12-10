@@ -1087,7 +1087,8 @@ def analyze_youtube_url(
 CANVAS_SIZES = {"9:16": (1080, 1920), "4:5": (1080, 1350), "1:1": (1080, 1080), "16:9": (1920, 1080)}
 IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp")
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-LOGO_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+# Corners, plus centred spots for watermarks a campaign wants "away from the corners"
+LOGO_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "top-center", "center", "bottom-center")
 
 
 def even(value: float) -> int:
@@ -1414,7 +1415,7 @@ def render_vertical_short(
         raise HTTPException(status_code=400, detail=f"aspect_ratio must be one of {', '.join(CANVAS_SIZES)}.")
     if framing not in ("auto", "speaker", "fit"):
         raise HTTPException(status_code=400, detail="framing must be auto, speaker or fit.")
-    if banner_position not in ("bottom", "top", "background") or logo_position not in LOGO_CORNERS:
+    if banner_position not in ("bottom", "top", "background") or logo_position not in LOGO_POSITIONS:
         raise HTTPException(status_code=400, detail="Unknown banner or logo position.")
     if watermark_position not in WATERMARK_POSITIONS or progress_bar not in ("none", "top", "bottom"):
         raise HTTPException(status_code=400, detail="Unknown watermark or progress bar position.")
@@ -1608,10 +1609,21 @@ def render_vertical_short(
         opacity = min(max(logo_opacity, 0.05), 1.0)
         margin = round(W * 0.04)
         # Keep the logo inside the video area, clear of a header/footer banner
-        top = margin + (BH if banner_path and banner_position == "top" else 0)
-        bottom = f"H-h-{margin + (BH if banner_path and banner_position == 'bottom' else 0)}"
-        x = str(margin) if logo_position.endswith("left") else f"W-w-{margin}"
-        y = str(top) if logo_position.startswith("top") else bottom
+        top_bh = BH if banner_path and banner_position == "top" else 0
+        bottom_bh = BH if banner_path and banner_position == "bottom" else 0
+        top = margin + top_bh
+        bottom = f"H-h-{margin + bottom_bh}"
+        if logo_position.endswith("center"):
+            x = "(W-w)/2"
+            # Centred spots stay clear of the hook/title at the top and the captions lower down
+            y = {
+                "top-center": str(top_bh + round(AH * 0.17)),
+                "center": f"{top_bh}+({AH}-h)/2",
+                "bottom-center": f"H-h-{bottom_bh + round(AH * 0.17)}",
+            }[logo_position]
+        else:
+            x = str(margin) if logo_position.endswith("left") else f"W-w-{margin}"
+            y = str(top) if logo_position.startswith("top") else bottom
         filters.append(f"[{next_input}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={opacity}[logo]")
         filters.append(f"[{canvas}][logo]overlay={x}:{y}:shortest=1[withlogo]")
         canvas = "withlogo"
