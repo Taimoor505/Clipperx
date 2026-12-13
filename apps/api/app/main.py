@@ -819,10 +819,13 @@ def analyze_with_transcript(
     min_seconds: float = Form(transcript_pipeline.MIN_CLIP_SECONDS),  # the campaign's clip length rules
     max_seconds: float = Form(transcript_pipeline.MAX_CLIP_SECONDS),
     content_type: str = Form("podcast"),
+    model_fallback: bool = Form(True),
 ):
     """
     Transcribes the upload locally with Whisper, then lets an OpenRouter text model pick
     clips from the transcript. Captions use Whisper's measured word timings.
+    `model_fallback=false` means only `llm_model` may answer: if it fails, the analysis fails
+    instead of switching to a free model. True leaves it to CLIPPERX_MODEL_FALLBACK.
     """
     if not os.environ.get("OPENROUTER_API_KEY"):
         raise HTTPException(
@@ -851,7 +854,7 @@ def analyze_with_transcript(
         notes: List[str] = []
         candidates, llm_model = transcript_pipeline.pick_clips(
             segments, max_clips, llm_model, min_seconds, max_seconds,
-            content_type=content_type, notes=notes,
+            content_type=content_type, notes=notes, allow_fallback=None if model_fallback else False,
         )
         select_seconds = time.time() - started
         jobs.report("build", None, "Snapping clips to whole sentences")
@@ -964,6 +967,7 @@ def start_analysis_job(
     timestamps: str = Form(""),
     selectedModel: str = Form(""),
     content_type: str = Form("podcast"),
+    model_fallback: bool = Form(True),  # false = use llm_model only, never a fallback
 ):
     """
     Starts clip analysis of an uploaded/imported video in the background and returns its job
@@ -988,10 +992,10 @@ def start_analysis_job(
         return analyze_with_transcript(video=None, video_id=video_id, llm_model=llm_model,
                                        max_clips=max_clips, vocabulary=vocabulary,
                                        min_seconds=min_seconds, max_seconds=max_seconds,
-                                       content_type=content_type)
+                                       content_type=content_type, model_fallback=model_fallback)
 
     dedupe = json.dumps([video_id, engine, max_clips, min_seconds, max_seconds, llm_model, vocabulary,
-                         timestamps, selectedModel, content_type])
+                         timestamps, selectedModel, content_type, model_fallback])
     job = jobs.manager.submit("analyze", owner_of(request), dedupe, work, _job_error)
     return job.public()
 

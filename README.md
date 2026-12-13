@@ -186,8 +186,10 @@ stays in their browser.
 - **Framing is heuristic.** It uses face detection plus mouth motion. Laughing, off-camera
   speakers and overlapping speech confuse it. Use "Fit" framing, or check the crop, for
   anything that matters.
-- **Free models** have daily limits and can be slow or busy. The app shows which model
-  answered.
+- **Free models** have daily limits and can be slow or busy. By default another free model
+  takes over and the app shows which one answered. Tick "Always use this model" under the
+  model menu to stop that: the analysis then fails with the model's error instead. The
+  app remembers the model you chose.
 - **Gemini engine** timestamps are about one second precise (Gemini samples one frame a
   second), and its captions come from the model rather than from Whisper.
 - **No social posting.** ClipperX never says something was published.

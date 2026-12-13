@@ -53,6 +53,14 @@ import {
   type JobStatus,
 } from '@/lib/api';
 import { CONTENT_TYPES, progressFromJob, type ContentType, type PipelineProgress } from '@/lib/pipeline';
+import {
+  canAlwaysUse,
+  DEFAULT_MODEL_CHOICE,
+  loadModelChoice,
+  modelFormFields,
+  saveModelChoice,
+  type ModelChoice,
+} from '@/lib/modelChoice';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -1197,7 +1205,12 @@ export default function ClipperStudio() {
   const [analysisEngine, setAnalysisEngine] = useState<'transcript' | 'gemini' | 'gameplay'>(
     'transcript'
   );
-  const [llmModel, setLlmModel] = useState<string>(OPENROUTER_MODELS[0].id);
+  // The clip-picking model, remembered between launches (see lib/modelChoice.ts)
+  const [modelChoice, setModelChoiceState] = useState<ModelChoice>(DEFAULT_MODEL_CHOICE);
+  const setModelChoice = (next: ModelChoice) => {
+    setModelChoiceState(next);
+    saveModelChoice(next);
+  };
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   // Processing progress (Step 2): only from real work, `fraction` null when unknown
@@ -1220,6 +1233,7 @@ export default function ClipperStudio() {
     // reading localStorage during render would make the first client render differ from it
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setExportLayout(loadExportLayout());
+    setModelChoiceState(loadModelChoice(OPENROUTER_MODELS.map((m) => m.id)));
     layoutLoaded.current = true;
   }, []);
 
@@ -1379,7 +1393,9 @@ export default function ClipperStudio() {
         form.append('vocabulary', exportLayout.terms);
         form.append('content_type', contentType);
         if (fromTimestamps) form.append('timestamps', timestampsText);
-        if (engine === 'transcript') form.append('llm_model', llmModel);
+        if (engine === 'transcript') {
+          for (const [name, value] of modelFormFields(modelChoice)) form.append(name, value);
+        }
         if (engine === 'gemini') form.append('selectedModel', selectedModel);
         data = await runAnalysisJob<AnalysisResult>(
           form,
@@ -2132,8 +2148,13 @@ export default function ClipperStudio() {
                       Clip-picking model
                     </label>
                     <select
-                      value={llmModel}
-                      onChange={(e) => setLlmModel(e.target.value)}
+                      value={modelChoice.model}
+                      onChange={(e) =>
+                        setModelChoice({
+                          model: e.target.value,
+                          alwaysUse: modelChoice.alwaysUse && canAlwaysUse(e.target.value),
+                        })
+                      }
                       className="w-full h-9 px-3 rounded-xl bg-canvas border border-line text-xs text-ink focus:outline-none focus:border-line"
                     >
                       <optgroup label="Free">
@@ -2151,9 +2172,21 @@ export default function ClipperStudio() {
                         ))}
                       </optgroup>
                     </select>
+                    {canAlwaysUse(modelChoice.model) && (
+                      <label className="flex items-start gap-2 text-xs text-ink cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={modelChoice.alwaysUse}
+                          onChange={(e) => setModelChoice({ ...modelChoice, alwaysUse: e.target.checked })}
+                        />
+                        <span>Always use this model</span>
+                      </label>
+                    )}
                     <p className="text-[11px] text-ink-subtle">
-                      If the chosen model fails or is busy, a free model answers instead, and the
-                      results say which model picked the clips.
+                      {modelChoice.alwaysUse
+                        ? 'Only this model picks clips. If it fails or is busy, the analysis stops with its error instead of switching models.'
+                        : 'If the chosen model fails or is busy, a free model answers instead, and the results say which model picked the clips.'}
                     </p>
                   </div>
                 )}
