@@ -19,6 +19,7 @@ edits; it does not predict views, and it does not post anything for you.
 | Clips chosen by sentence id, start on their hook sentence, 18-45 s by default | Works, tested |
 | Rubric score per clip (8 criteria, weights in code), confidence, "check this" flags | Works; scores are heuristics |
 | Title, on-screen hook line, description and 3-5 hashtags per clip | Works (written by the model) |
+| Caption and hashtags per clip for Instagram, TikTok, YouTube, Facebook and X | Works, limits tested; hashtags come from the clip, not live trend data |
 | Content types (podcast, interview, tutorial, product, gaming, reaction, talking head) | Works (changes the prompt) |
 | Clip picking by Gemini watching the video | Works, needs `GEMINI_API_KEY`; less tested |
 | Gameplay highlights from sound and motion (no speech) | Works, experimental |
@@ -67,6 +68,7 @@ flowchart LR
     (editorial decisions only; no FFmpeg)
   - `candidates.py`: safe parsing of model answers
   - `render_qa.py`: checks on each finished render
+  - `posts.py`: captions and hashtags per platform (limits and campaign tags: `lib/posts.ts`)
   - `reframe.py`: speaker framing
   - `edits.py`: time edits
   - `jobs.py`: background jobs

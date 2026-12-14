@@ -31,6 +31,7 @@ import {
   CaptionPresetName,
   timestampToSeconds,
 } from '@/lib/clip';
+import PostPanel from './PostPanel';
 import TranscriptEditor from './TranscriptEditor';
 import CaptionStylePicker from './CaptionStylePicker';
 import ViralityInsightsModal from './ViralityInsightsModal';
@@ -38,7 +39,6 @@ import {
   CampaignOptions,
   CampaignSettingsSections,
   DEFAULT_CAMPAIGN_OPTIONS,
-  PostCaptionPanel,
   PresetBar,
   appendCampaignOptions,
 } from './CampaignSettings';
@@ -849,7 +849,6 @@ function MinimalVerticalClipCard({
                 {(
                   [
                     ['broll', broll.length ? `B-roll (${broll.length})` : 'B-roll', ImageIcon],
-                    ['post', 'Post caption', Share2],
                     ['style', 'Caption style', Palette],
                     ['insights', 'Why this clip', BarChart3],
                   ] as const
@@ -872,6 +871,15 @@ function MinimalVerticalClipCard({
             )}
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={() => onOpenModal('post')}
+          className="w-full h-9 px-3 rounded-lg border border-line text-sm text-ink hover:bg-surface-2 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+        >
+          <Share2 className="w-4 h-4 text-ink-muted" />
+          Caption and hashtags
+        </button>
       </div>
     </article>
   );
@@ -2018,7 +2026,13 @@ export default function ClipperStudio() {
 
       <AnimatePresence>
         {activeModal === 'post' && activeClip && (
-          <PostCaptionPanel clip={activeClip} options={exportLayout} onClose={() => setActiveModal(null)} />
+          <PostPanel
+            key={activeClip.clip_id}
+            clip={activeClip}
+            tags={exportLayout}
+            modelChoice={modelChoice}
+            onClose={() => setActiveModal(null)}
+          />
         )}
       </AnimatePresence>
 

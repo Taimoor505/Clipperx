@@ -2,10 +2,8 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch, apiJson } from '@/lib/api';
-import { motion } from 'motion/react';
-import { Check, Copy, Loader2, Save, Trash2, X } from 'lucide-react';
+import { Check, Loader2, Save, Trash2, X } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
-import type { ViralClipSegment } from '@/lib/clip';
 
 /** A campaign file kept on the backend (music, intro, outro), referred to by id. */
 export type AssetRef = { id: string; name: string } | null;
@@ -802,103 +800,5 @@ export function PresetBar<T>({
         Saves everything here: names, layout, banner, logo, captions, text, edits, music and tags.
       </p>
     </div>
-  );
-}
-
-// --- Post caption --------------------------------------------------------------------------
-
-function postText(clip: ViralClipSegment, o: CampaignOptions, tags: string): string {
-  // The model's description and hashtags come first; the campaign's required tags are added
-  const hashtags = [...(clip.hashtags ?? []), o.hashtags.trim(), tags.trim()].filter(Boolean).join(' ');
-  return [clip.title, clip.description ?? '', hashtags].filter(Boolean).join('\n\n').trim();
-}
-
-function CopyBox({ label, initial }: { label: string; initial: string }) {
-  const [text, setText] = useState(initial);
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-ink-muted">{label}</span>
-        <button
-          type="button"
-          onClick={async () => {
-            await navigator.clipboard.writeText(text).catch(() => {});
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1500);
-          }}
-          className="h-7 px-2.5 rounded-md border border-line text-xs font-medium hover:bg-surface-2 cursor-pointer flex items-center gap-1.5"
-        >
-          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-      </div>
-      <textarea
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        rows={4}
-        aria-label={`${label} caption`}
-        className="w-full px-3 py-2 rounded-lg bg-canvas border border-line text-sm text-ink focus:outline-none focus:border-accent resize-none"
-      />
-    </div>
-  );
-}
-
-/** Ready-to-paste captions per platform, with the campaign's hashtags and required tags. */
-export function PostCaptionPanel({
-  clip,
-  options,
-  onClose,
-}: {
-  clip: ViralClipSegment;
-  options: CampaignOptions;
-  onClose: () => void;
-}) {
-  const noTags = !options.hashtags && !options.tagsYoutube && !options.tagsInstagram && !options.tagsTiktok;
-  return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex justify-end bg-overlay"
-    >
-      <motion.div
-        role="dialog"
-        aria-label="Post caption"
-        initial={{ x: 32, opacity: 0 }}
-        animate={{ x: 0, opacity: 1 }}
-        exit={{ x: 32, opacity: 0 }}
-        transition={{ duration: 0.18, ease: 'easeOut' }}
-        onClick={(e) => e.stopPropagation()}
-        className="h-full w-full max-w-md border-l border-line bg-surface overflow-y-auto"
-      >
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-surface px-5 h-14">
-          <div className="min-w-0">
-            <h3 className="text-[15px] font-semibold">Post caption</h3>
-            <p className="text-xs text-ink-muted truncate">{clip.title}</p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close post caption"
-            className="w-8 h-8 rounded-lg text-ink-muted hover:text-ink hover:bg-surface-2 flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        <div className="p-5 space-y-5">
-          {noTags && (
-            <p className="text-sm text-ink-muted">
-              Add the campaign&rsquo;s hashtags and required tags in Settings, under Post caption
-              tags, and they&rsquo;ll be filled in here.
-            </p>
-          )}
-          <CopyBox key={`yt-${clip.clip_id}`} label="YouTube Shorts" initial={postText(clip, options, options.tagsYoutube)} />
-          <CopyBox key={`ig-${clip.clip_id}`} label="Instagram Reels" initial={postText(clip, options, options.tagsInstagram)} />
-          <CopyBox key={`tt-${clip.clip_id}`} label="TikTok" initial={postText(clip, options, options.tagsTiktok)} />
-        </div>
-      </motion.div>
-    </motion.div>
   );
 }
