@@ -328,6 +328,16 @@ def _complete(api_key: str, model_name: str, prompt: str) -> str:
     return text
 
 
+def model_order(model: Optional[str], allow_fallback: Optional[bool] = None) -> List[str]:
+    """The models to try, in order. `allow_fallback` None = CLIPPERX_MODEL_FALLBACK decides."""
+    if allow_fallback is None:
+        allow_fallback = os.environ.get("CLIPPERX_MODEL_FALLBACK", "1") != "0"
+    model = model or DEFAULT_OPENROUTER_MODEL
+    if model == AUTO_FREE:
+        return list(FREE_MODEL_CHAIN)
+    return [model] + ([m for m in FREE_MODEL_CHAIN if m != model] if allow_fallback else [])
+
+
 def pick_clips(segments: List[dict], max_clips: int, model: Optional[str],
                min_seconds: float = MIN_CLIP_SECONDS, max_seconds: float = MAX_CLIP_SECONDS,
                content_type: str = "podcast", allow_fallback: Optional[bool] = None,
@@ -347,12 +357,7 @@ def pick_clips(segments: List[dict], max_clips: int, model: Optional[str],
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise PipelineError("OPENROUTER_API_KEY environment variable is not configured.")
-    if allow_fallback is None:
-        allow_fallback = os.environ.get("CLIPPERX_MODEL_FALLBACK", "1") != "0"
-    model = model or DEFAULT_OPENROUTER_MODEL
-    order = list(FREE_MODEL_CHAIN) if model == AUTO_FREE else [model]
-    if allow_fallback and model != AUTO_FREE:
-        order += [m for m in FREE_MODEL_CHAIN if m != model]
+    order = model_order(model, allow_fallback)
 
     sentences = editorial.sentence_index(segments)
     if not sentences:

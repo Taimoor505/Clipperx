@@ -36,7 +36,7 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - exercised by a fresh c
         f"Original error: {_exc}"
     )
 
-from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, reframe, render_qa,
+from app import (candidates, config, editorial, edits, gameplay_highlights, jobs, posts, reframe, render_qa,
                  security, storage, transcript_pipeline)
 
 config.setup_logging()
@@ -998,6 +998,25 @@ def start_analysis_job(
                          timestamps, selectedModel, content_type, model_fallback])
     job = jobs.manager.submit("analyze", owner_of(request), dedupe, work, _job_error)
     return job.public()
+
+
+class PostTextRequest(BaseModel):
+    title: str = Field("", max_length=500)
+    transcript: str = Field("", max_length=50000)
+    llm_model: str = ""
+    model_fallback: bool = True  # false = use llm_model only, never a fallback
+
+
+@app.post("/api/post-text")
+def write_post_text(payload: PostTextRequest):
+    """Captions and hashtags for each platform, written from one clip's own words."""
+    if not payload.transcript.strip() and not payload.title.strip():
+        raise HTTPException(status_code=400, detail="This clip has no words to write a post from.")
+    try:
+        return posts.write_posts(payload.title, payload.transcript, payload.llm_model,
+                                 allow_fallback=None if payload.model_fallback else False)
+    except transcript_pipeline.PipelineError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.get("/api/jobs/{job_id}")

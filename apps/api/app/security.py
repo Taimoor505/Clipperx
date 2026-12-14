@@ -24,6 +24,7 @@ from app import config
 OPEN_PATHS = ("/api/health",)
 EXPENSIVE_PREFIXES = (
     "/api/analyze", "/api/clips-from-timestamps", "/api/render", "/api/jobs", "/api/uploads",
+    "/api/post-text",
 )
 EXPENSIVE_EXACT = ("/api/downloads",)  # POST starts a download; polling is cheap
 
